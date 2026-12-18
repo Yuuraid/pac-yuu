@@ -310,15 +310,17 @@ export class GameRenderer {
     ctx.drawImage(doorImg, 13 * TILE_PX, 12 * TILE_PX, TILE_PX, TILE_PX);
     ctx.drawImage(doorImg, 14 * TILE_PX, 12 * TILE_PX, TILE_PX, TILE_PX);
 
-    // 3. Pellets & Power Pellets
-    const powerBlink = Math.floor(state.tick / 6) % 2 === 0;
+    // 3. Pellets & Power Pellets (dim pulse instead of vanishing so last Power YoYu stays visible)
+    const powerBright = Math.floor(state.tick / 6) % 2 === 0;
     for (let ty = 0; ty < MAZE_HEIGHT; ty++) {
       for (let tx = 0; tx < MAZE_WIDTH; tx++) {
         const cell = state.pellets[ty * MAZE_WIDTH + tx];
         if (cell === 1) {
           ctx.drawImage(this.assets.pellet, tx * TILE_PX, ty * TILE_PX, TILE_PX, TILE_PX);
-        } else if (cell === 2 && powerBlink) {
+        } else if (cell === 2) {
+          if (!powerBright) ctx.globalAlpha = 0.4;
           ctx.drawImage(this.assets.powerPellet, tx * TILE_PX, ty * TILE_PX, TILE_PX, TILE_PX);
+          ctx.globalAlpha = 1;
         }
       }
     }

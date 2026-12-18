@@ -37,7 +37,8 @@ import type { Direction, GameState, GhostState, InputEvent, PlayerState, ReplayR
 
 const WORLD_WIDTH = MAZE_WIDTH * SUB_TILE;
 const CORNER_TOLERANCE = 28; // sub-units (~0.23 tile) for snappy turns
-const COLLISION_DIST_SQ = 76 * 76;
+const COLLISION_DIST_SQ = 68 * 68;
+const PELLET_PICKUP_DIST_SQ = 70 * 70;
 const FRUIT_COLLISION_DIST_SQ = 84 * 84;
 const FRUIT_X = 14 * SUB_TILE;
 const FRUIT_Y = 17 * SUB_TILE + HALF_TILE;
@@ -630,67 +631,95 @@ function moveGhost(state: GameState, maze: MazeDefinition, ghost: GhostState): v
   }
 }
 
-function handlePelletsAndFruit(state: GameState, maze: MazeDefinition): void {
-  const tx = wrapTileX(posToTile(state.player.x));
-  const ty = posToTile(state.player.y);
+function consumePelletAt(state: GameState, maze: MazeDefinition, tx: number, ty: number): boolean {
   const idx = tileIndex(tx, ty);
   const cell = state.pellets[idx];
+  if (cell !== 1 && cell !== 2) return false;
 
-  if (cell === 1 || cell === 2) {
-    state.pellets[idx] = 0;
-    state.pelletsRemaining -= 1;
-    state.pelletsEatenThisLevel += 1;
+  state.pellets[idx] = 0;
+  state.pelletsRemaining -= 1;
+  state.pelletsEatenThisLevel += 1;
 
-    if (cell === 1) {
-      addScore(state, POINTS_PELLET);
-    } else {
-      addScore(state, POINTS_POWER);
-      const cfg = getLevelConfig(state.level);
-      state.ghostCombo = 0;
-      if (cfg.frightTicks > 0) {
-        state.frightenedTimer = cfg.frightTicks;
-        state.frightenedDuration = cfg.frightTicks;
-        for (const ghost of state.ghosts) {
-          if (ghost.mode === "scatter" || ghost.mode === "chase") {
-            ghost.mode = "frightened";
-            ghost.pendingReverse = true;
-          } else if (ghost.mode === "frightened") {
-            ghost.pendingReverse = true;
-          }
+  if (cell === 1) {
+    addScore(state, POINTS_PELLET);
+  } else {
+    addScore(state, POINTS_POWER);
+    const cfg = getLevelConfig(state.level);
+    state.ghostCombo = 0;
+    if (cfg.frightTicks > 0) {
+      state.frightenedTimer = cfg.frightTicks;
+      state.frightenedDuration = cfg.frightTicks;
+      for (const ghost of state.ghosts) {
+        if (ghost.mode === "scatter" || ghost.mode === "chase") {
+          ghost.mode = "frightened";
+          ghost.pendingReverse = true;
+        } else if (ghost.mode === "frightened") {
+          ghost.pendingReverse = true;
         }
-      } else {
-        // Classic high-level rule: power pellet reverses ghosts without making them edible
-        for (const ghost of state.ghosts) {
-          if (ghost.mode === "scatter" || ghost.mode === "chase") {
-            ghost.pendingReverse = true;
-          }
+      }
+    } else {
+      // Classic high-level rule: power pellet reverses ghosts without making them edible
+      for (const ghost of state.ghosts) {
+        if (ghost.mode === "scatter" || ghost.mode === "chase") {
+          ghost.pendingReverse = true;
         }
       }
     }
+  }
 
-    // Spawn bonus item at ~29% and ~70% of map pellets eaten (70 and 170 on classic 244-dot map)
-    const fruitFirst = Math.floor(maze.totalPellets * 0.29);
-    const fruitSecond = Math.floor(maze.totalPellets * 0.7);
-    if (
-      (state.pelletsEatenThisLevel === fruitFirst && state.fruitSpawnCount === 0) ||
-      (state.pelletsEatenThisLevel === fruitSecond && state.fruitSpawnCount === 1)
-    ) {
-      const cfg = getLevelConfig(state.level);
-      state.fruitSpawnCount += 1;
-      state.fruit = {
-        active: true,
-        x: FRUIT_X,
-        y: FRUIT_Y,
-        timer: FRUIT_DURATION_TICKS,
-        points: cfg.fruitPoints,
-        kind: cfg.fruitKind,
-      };
-    }
+  // Spawn bonus item at ~29% and ~70% of map pellets eaten (70 and 170 on classic 244-dot map)
+  const fruitFirst = Math.floor(maze.totalPellets * 0.29);
+  const fruitSecond = Math.floor(maze.totalPellets * 0.7);
+  if (
+    (state.pelletsEatenThisLevel === fruitFirst && state.fruitSpawnCount === 0) ||
+    (state.pelletsEatenThisLevel === fruitSecond && state.fruitSpawnCount === 1)
+  ) {
+    const cfg = getLevelConfig(state.level);
+    state.fruitSpawnCount += 1;
+    state.fruit = {
+      active: true,
+      x: FRUIT_X,
+      y: FRUIT_Y,
+      timer: FRUIT_DURATION_TICKS,
+      points: cfg.fruitPoints,
+      kind: cfg.fruitKind,
+    };
+  }
 
-    if (state.pelletsRemaining === 0) {
-      state.phase = "level_clear";
-      state.phaseTimer = LEVEL_CLEAR_TICKS;
-      return;
+  if (state.pelletsRemaining === 0) {
+    state.phase = "level_clear";
+    state.phaseTimer = LEVEL_CLEAR_TICKS;
+    return true;
+  }
+
+  return false;
+}
+
+function handlePelletsAndFruit(state: GameState, maze: MazeDefinition): void {
+  const tx = wrapTileX(posToTile(state.player.x));
+  const ty = posToTile(state.player.y);
+
+  if (consumePelletAt(state, maze, tx, ty)) return;
+
+  // Also allow pickup when Yuura's sprite overlaps an adjacent walkable tile's pellet center
+  // (radius 70 > ghost collision 68 so reaching the last pellet cleanly clears the stage).
+  const px = state.player.x;
+  const py = state.player.y;
+  for (const dir of DIR_PRIORITY) {
+    const dv = DIR_VEC[dir];
+    const ntx = wrapTileX(tx + dv.dx);
+    const nty = ty + dv.dy;
+    if (!isWalkableForPlayer(maze, ntx, nty)) continue;
+    const cell = state.pellets[tileIndex(ntx, nty)];
+    if (cell !== 1 && cell !== 2) continue;
+
+    const cx = tileCenter(ntx);
+    const cy = tileCenter(nty);
+    let dx = Math.abs(px - cx);
+    if (dx > WORLD_WIDTH / 2) dx = WORLD_WIDTH - dx;
+    const dy = py - cy;
+    if (dx * dx + dy * dy <= PELLET_PICKUP_DIST_SQ) {
+      if (consumePelletAt(state, maze, ntx, nty)) return;
     }
   }
 

@@ -137,6 +137,32 @@ describe("Deterministic Engine & Replay", () => {
     expect(verified.ghostsEaten).toBe(live.ghostsEatenTotal);
   });
 
+  it("clears the stage instead of dying when touching the last pellet next to a ghost", () => {
+    const state = createInitialState(123);
+    state.phase = "playing";
+    // Leave only 1 pellet at (15, 23) (center x = 1860, y = 2820)
+    state.pellets.fill(0);
+    state.pellets[23 * MAZE_WIDTH + 15] = 1;
+    state.pelletsRemaining = 1;
+    state.pelletsEatenThisLevel = 243;
+
+    // Position Yuura approaching from tile 14 toward tile 15, overlapping edge of tile 15
+    state.player.x = 15 * 120 - 6; // distance to pellet center (1860) is 66 <= 70
+    state.player.y = 23 * 120 + 60;
+    state.player.dir = "R";
+    state.player.queuedDir = "R";
+
+    // Place Blinky right on the pellet center (within ghost collision distance 66 < 68)
+    state.ghosts[0].mode = "chase";
+    state.ghosts[0].x = 15 * 120 + 60;
+    state.ghosts[0].y = 23 * 120 + 60;
+    state.ghosts[0].dir = "L";
+
+    stepGame(state);
+    expect(state.pelletsRemaining).toBe(0);
+    expect(state.phase).toBe("level_clear");
+  });
+
   it("rejects tampered input logs that continue well past real death", () => {
     const seed = 42;
     const natural = replayInputs(seed, []);

@@ -12,7 +12,7 @@ import {
 } from "./_lib/security";
 
 const MAX_SESSION_AGE_MS = 3 * 60 * 60 * 1000; // 3 hours
-const TIMING_GRACE_MS = 3500; // allowance for minor frame jitter & network roundtrip
+const MIN_TIMING_GRACE_MS = 8000; // allowance for network roundtrip & browser/OS timer drift
 
 interface SubmitBody {
   token?: unknown;
@@ -71,9 +71,10 @@ export default async function handler(req: Request, context?: Partial<Context>):
       return jsonResponse({ error: replay.reason ?? "Replay verification failed" }, 400);
     }
 
-    // Wall-clock anti-speedhack check
+    // Wall-clock anti-speedhack check (8s floor + 5% drift margin)
     const expectedMs = Math.floor((replay.totalTicks / LOGIC_TPS) * 1000);
-    if (elapsedMs + TIMING_GRACE_MS < expectedMs) {
+    const allowedGraceMs = Math.max(MIN_TIMING_GRACE_MS, Math.floor(expectedMs * 0.05));
+    if (elapsedMs + allowedGraceMs < expectedMs) {
       return jsonResponse({ error: "Run duration failed timing verification" }, 400);
     }
 
@@ -81,47 +82,51 @@ export default async function handler(req: Request, context?: Partial<Context>):
     const ipHash = hashIp(getClientIp(req, context?.ip));
     const inputsJson = JSON.stringify(inputCheck.inputs);
 
-    await db.execute({
-      sql: `INSERT INTO runs (
-        id, session_id, username, username_norm, score, level, total_ticks,
-        ghosts_eaten, fruits_eaten, seed, inputs_json, ip_hash, elapsed_ms, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        runId,
-        session.sessionId,
-        userCheck.username,
-        userCheck.norm,
-        replay.score,
-        replay.level,
-        replay.totalTicks,
-        replay.ghostsEaten,
-        replay.fruitsEaten,
-        session.seed,
-        inputsJson,
-        ipHash,
-        elapsedMs,
-        now,
-      ],
-    });
-
     const prevBestRes = await db.execute({
       sql: "SELECT score FROM leaderboard WHERE username_norm = ? LIMIT 1",
       args: [userCheck.norm],
     });
     const prevBest = prevBestRes.rows.length > 0 ? Number(prevBestRes.rows[0].score) : null;
 
-    await db.execute({
-      sql: `INSERT INTO leaderboard (username_norm, username, score, level, run_id, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(username_norm) DO UPDATE SET
-          username = excluded.username,
-          score = excluded.score,
-          level = excluded.level,
-          run_id = excluded.run_id,
-          updated_at = excluded.updated_at
-        WHERE excluded.score > leaderboard.score`,
-      args: [userCheck.norm, userCheck.username, replay.score, replay.level, runId, now],
-    });
+    await db.batch(
+      [
+        {
+          sql: `INSERT INTO runs (
+            id, session_id, username, username_norm, score, level, total_ticks,
+            ghosts_eaten, fruits_eaten, seed, inputs_json, ip_hash, elapsed_ms, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [
+            runId,
+            session.sessionId,
+            userCheck.username,
+            userCheck.norm,
+            replay.score,
+            replay.level,
+            replay.totalTicks,
+            replay.ghostsEaten,
+            replay.fruitsEaten,
+            session.seed,
+            inputsJson,
+            ipHash,
+            elapsedMs,
+            now,
+          ],
+        },
+        {
+          sql: `INSERT INTO leaderboard (username_norm, username, score, level, run_id, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(username_norm) DO UPDATE SET
+              username = excluded.username,
+              score = excluded.score,
+              level = excluded.level,
+              run_id = excluded.run_id,
+              updated_at = excluded.updated_at
+            WHERE excluded.score > leaderboard.score`,
+          args: [userCheck.norm, userCheck.username, replay.score, replay.level, runId, now],
+        },
+      ],
+      "write"
+    );
 
     const updatedRes = await db.execute({
       sql: "SELECT score, updated_at FROM leaderboard WHERE username_norm = ? LIMIT 1",

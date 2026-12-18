@@ -23,6 +23,7 @@ const TICK_MS = 1000 / LOGIC_TPS;
 const LS_BEST_KEY = "pacyuu_local_best";
 const LS_USER_KEY = "pacyuu_last_username";
 const LS_LB_OPEN = "pacyuu_lb_open";
+const LS_PENDING_RUN = "pacyuu_pending_run";
 const SS_ADMIN_KEY = "pacyuu_admin_key";
 
 const KEY_TO_DIR: Record<string, Direction> = {
@@ -45,6 +46,15 @@ interface LiveRunContext {
   lastRecordedDir: Direction | null;
   pendingDir: Direction | null;
   submitted: boolean;
+}
+
+interface PendingRunSnapshot {
+  token: string;
+  seed: number;
+  inputs: InputEvent[];
+  score: number;
+  level: number;
+  ghostsEaten: number;
 }
 
 interface ReplayContext {
@@ -73,6 +83,9 @@ async function bootstrap(): Promise<void> {
   const overlayGameOver = el<HTMLDivElement>("overlay-gameover");
   const startError = el<HTMLParagraphElement>("start-error");
   const btnStart = el<HTMLButtonElement>("btn-start");
+  const pendingRunBox = el<HTMLDivElement>("pending-run-box");
+  const pendingRunText = el<HTMLParagraphElement>("pending-run-text");
+  const btnRecoverSubmit = el<HTMLButtonElement>("btn-recover-submit");
 
   const goScore = el<HTMLSpanElement>("go-score");
   const goLevel = el<HTMLSpanElement>("go-level");
@@ -130,6 +143,12 @@ async function bootstrap(): Promise<void> {
 
     stepGame(state, dirForTick);
 
+    if (prevPhase !== "ready" && state.phase === "ready" && liveRun) {
+      // Engine resets player.dir/queuedDir to "L" on new life / new stage, so sync input tracker.
+      liveRun.pendingDir = null;
+      liveRun.lastRecordedDir = "L";
+    }
+
     if (state.pelletsRemaining < prevPellets) {
       const atePower =
         state.frightenedTimer > prevFright ||
@@ -170,9 +189,52 @@ async function bootstrap(): Promise<void> {
   let localBest = Number(localStorage.getItem(LS_BEST_KEY) || "0") || 0;
   let lastRenderedLives = -1;
   let lastAppliedTheme = "";
+  let gameOverOpenedAt = 0;
 
   inputUsername.value = localStorage.getItem(LS_USER_KEY) || "";
   hudBest.textContent = String(localBest);
+
+  function loadPendingRun(): PendingRunSnapshot | null {
+    try {
+      const raw = localStorage.getItem(LS_PENDING_RUN);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<PendingRunSnapshot>;
+      if (
+        typeof parsed.token !== "string" ||
+        typeof parsed.seed !== "number" ||
+        !Array.isArray(parsed.inputs) ||
+        typeof parsed.score !== "number"
+      ) {
+        return null;
+      }
+      return parsed as PendingRunSnapshot;
+    } catch {
+      return null;
+    }
+  }
+
+  function savePendingRun(snap: PendingRunSnapshot | null): void {
+    if (!snap) {
+      localStorage.removeItem(LS_PENDING_RUN);
+      pendingRunBox.classList.add("hidden");
+      return;
+    }
+    try {
+      localStorage.setItem(LS_PENDING_RUN, JSON.stringify(snap));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  function refreshPendingRunBanner(): void {
+    const snap = loadPendingRun();
+    if (!snap || snap.score <= 0) {
+      pendingRunBox.classList.add("hidden");
+      return;
+    }
+    pendingRunText.textContent = `UNSUBMITTED RUN: ${snap.score.toLocaleString()} PTS (LV ${snap.level})`;
+    pendingRunBox.classList.remove("hidden");
+  }
 
   // Build reusable life icon data URL from frame 0 (clean closed profile) of player sprite
   const lifeIconUrl = (() => {
@@ -305,12 +367,13 @@ async function bootstrap(): Promise<void> {
 
     try {
       const session = await startServerSession();
+      savePendingRun(null);
       state = createInitialState(session.seed);
       liveRun = {
         token: session.token,
         seed: session.seed,
         inputs: [],
-        lastRecordedDir: null,
+        lastRecordedDir: "L",
         pendingDir: null,
         submitted: false,
       };
@@ -334,22 +397,45 @@ async function bootstrap(): Promise<void> {
     }
   }
 
-  function showGameOver(): void {
+  function showGameOver(overrideSummary?: { score: number; level: number; ghosts: number }): void {
     mode = "gameover";
     audio.setBgmPlaying(false);
-    goScore.textContent = state.score.toLocaleString();
-    goLevel.textContent = String(state.level);
-    goGhosts.textContent = String(state.ghostsEatenTotal);
+    gameOverOpenedAt = performance.now();
+    const score = overrideSummary ? overrideSummary.score : state.score;
+    const level = overrideSummary ? overrideSummary.level : state.level;
+    const ghosts = overrideSummary ? overrideSummary.ghosts : state.ghostsEatenTotal;
+
+    if (!overrideSummary && liveRun && !liveRun.submitted && score > 0) {
+      savePendingRun({
+        token: liveRun.token,
+        seed: liveRun.seed,
+        inputs: liveRun.inputs,
+        score,
+        level,
+        ghostsEaten: ghosts,
+      });
+    }
+
+    goScore.textContent = score.toLocaleString();
+    goLevel.textContent = String(level);
+    goGhosts.textContent = String(ghosts);
     submitStatus.classList.add("hidden");
     submitStatus.className = "form-status hidden";
     btnSubmitScore.disabled = false;
+    overlayStart.classList.add("hidden");
     overlayGameOver.classList.remove("hidden");
-    inputUsername.focus();
+    // Delay focus slightly so held movement keys (WASD) don't type into username at death
+    window.setTimeout(() => {
+      if (mode === "gameover") {
+        inputUsername.focus();
+      }
+    }, 250);
   }
 
   submitForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (!liveRun || liveRun.submitted) return;
+    if (performance.now() - gameOverOpenedAt < 350) return;
 
     const username = inputUsername.value.trim();
     if (!username) return;
@@ -361,6 +447,7 @@ async function bootstrap(): Promise<void> {
     try {
       const res = await submitVerifiedRun(liveRun.token, username, liveRun.inputs);
       liveRun.submitted = true;
+      savePendingRun(null);
       localStorage.setItem(LS_USER_KEY, res.username);
 
       const note = res.improved
@@ -371,10 +458,27 @@ async function bootstrap(): Promise<void> {
       await refreshLeaderboard();
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Submission failed";
+      if (msg.toLowerCase().includes("already been submitted")) {
+        savePendingRun(null);
+      }
       submitStatus.textContent = msg.toUpperCase();
       submitStatus.className = "form-status err";
       btnSubmitScore.disabled = false;
     }
+  });
+
+  btnRecoverSubmit.addEventListener("click", () => {
+    const snap = loadPendingRun();
+    if (!snap) return;
+    liveRun = {
+      token: snap.token,
+      seed: snap.seed,
+      inputs: snap.inputs,
+      lastRecordedDir: "L",
+      pendingDir: null,
+      submitted: false,
+    };
+    showGameOver({ score: snap.score, level: snap.level, ghosts: snap.ghostsEaten });
   });
 
   btnStart.addEventListener("click", () => {
@@ -630,6 +734,7 @@ async function bootstrap(): Promise<void> {
   }
 
   applyLbVisibility();
+  refreshPendingRunBanner();
   updateHud();
   void refreshLeaderboard();
 

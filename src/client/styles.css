@@ -325,10 +325,25 @@ body {
 
 .form-status.ok {
   color: var(--lamplight);
+  padding: 6px 8px;
+  background: var(--ink);
+  border: 1px solid var(--lamplight);
 }
 
 .form-status.err {
-  color: var(--ember);
+  color: var(--paper);
+  padding: 6px 8px;
+  background: var(--oxblood);
+  border: 1px solid var(--ember);
+}
+
+.pending-run-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  background: var(--ink);
+  border: 2px solid var(--ember);
 }
 
 .px-btn {
