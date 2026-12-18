@@ -1,0 +1,704 @@
+import "./styles.css";
+import { LOGIC_TPS } from "../shared/constants";
+import { createInitialState, stepGame } from "../shared/engine";
+import { getMazeForLevel } from "../shared/maze";
+import type { Direction, GameState, InputEvent } from "../shared/types";
+import {
+  deleteAdminRun,
+  deleteAdminUser,
+  fetchAdminRuns,
+  fetchLeaderboard,
+  fetchReplay,
+  startServerSession,
+  submitVerifiedRun,
+  type AdminRunEntry,
+  type LeaderboardEntry,
+  type ReplayPayload,
+} from "./api";
+import { loadAssets, type GameAssets } from "./assets";
+import { AudioManager } from "./audio";
+import { GameRenderer } from "./renderer";
+
+const TICK_MS = 1000 / LOGIC_TPS;
+const LS_BEST_KEY = "pacyuu_local_best";
+const LS_USER_KEY = "pacyuu_last_username";
+const LS_LB_OPEN = "pacyuu_lb_open";
+const SS_ADMIN_KEY = "pacyuu_admin_key";
+
+const KEY_TO_DIR: Record<string, Direction> = {
+  ArrowUp: "U",
+  KeyW: "U",
+  ArrowLeft: "L",
+  KeyA: "L",
+  ArrowDown: "D",
+  KeyS: "D",
+  ArrowRight: "R",
+  KeyD: "R",
+};
+
+type AppMode = "idle" | "playing" | "gameover" | "replay";
+
+interface LiveRunContext {
+  token: string;
+  seed: number;
+  inputs: InputEvent[];
+  lastRecordedDir: Direction | null;
+  pendingDir: Direction | null;
+  submitted: boolean;
+}
+
+interface ReplayContext {
+  payload: ReplayPayload;
+  inputIdx: number;
+  paused: boolean;
+  speed: number;
+}
+
+function el<T extends HTMLElement>(id: string): T {
+  const found = document.getElementById(id);
+  if (!found) throw new Error(`Missing DOM element #${id}`);
+  return found as T;
+}
+
+async function bootstrap(): Promise<void> {
+  const appShell = el<HTMLDivElement>("app");
+  const canvas = el<HTMLCanvasElement>("game-canvas");
+  const hudScore = el<HTMLSpanElement>("hud-score");
+  const hudBest = el<HTMLSpanElement>("hud-best");
+  const hudLevel = el<HTMLSpanElement>("hud-level");
+  const hudLives = el<HTMLDivElement>("hud-lives");
+  const modeBadge = el<HTMLSpanElement>("mode-badge");
+
+  const overlayStart = el<HTMLDivElement>("overlay-start");
+  const overlayGameOver = el<HTMLDivElement>("overlay-gameover");
+  const startError = el<HTMLParagraphElement>("start-error");
+  const btnStart = el<HTMLButtonElement>("btn-start");
+
+  const goScore = el<HTMLSpanElement>("go-score");
+  const goLevel = el<HTMLSpanElement>("go-level");
+  const goGhosts = el<HTMLSpanElement>("go-ghosts");
+  const submitForm = el<HTMLFormElement>("submit-form");
+  const inputUsername = el<HTMLInputElement>("input-username");
+  const btnSubmitScore = el<HTMLButtonElement>("btn-submit-score");
+  const btnRetry = el<HTMLButtonElement>("btn-retry");
+  const submitStatus = el<HTMLParagraphElement>("submit-status");
+
+  const lbPanel = el<HTMLElement>("leaderboard-panel");
+  const lbBody = el<HTMLDivElement>("leaderboard-body");
+  const btnToggleBgm = el<HTMLButtonElement>("btn-toggle-bgm");
+  const btnToggleSfx = el<HTMLButtonElement>("btn-toggle-sfx");
+  const btnToggleLb = el<HTMLButtonElement>("btn-toggle-lb");
+  const btnHideLb = el<HTMLButtonElement>("btn-hide-lb");
+  const btnRefreshLb = el<HTMLButtonElement>("btn-refresh-lb");
+
+  const adminPanel = el<HTMLElement>("admin-panel");
+  const inputAdminKey = el<HTMLInputElement>("input-admin-key");
+  const btnAdminLogin = el<HTMLButtonElement>("btn-admin-login");
+  const btnAdminRefresh = el<HTMLButtonElement>("btn-admin-refresh");
+  const adminStatus = el<HTMLParagraphElement>("admin-status");
+  const adminRunsList = el<HTMLDivElement>("admin-runs-list");
+
+  const replayBar = el<HTMLDivElement>("replay-bar");
+  const replayInfo = el<HTMLSpanElement>("replay-info");
+  const replayTick = el<HTMLSpanElement>("replay-tick");
+  const btnReplayPlay = el<HTMLButtonElement>("btn-replay-play");
+  const btnReplaySpeed = el<HTMLButtonElement>("btn-replay-speed");
+  const btnReplayRestart = el<HTMLButtonElement>("btn-replay-restart");
+  const btnReplayExit = el<HTMLButtonElement>("btn-replay-exit");
+
+  const assets: GameAssets = await loadAssets();
+  const audio = new AudioManager();
+  const renderer = new GameRenderer(canvas, assets);
+
+  function syncSfxButton(): void {
+    btnToggleSfx.textContent = audio.isMuted() ? "SFX: OFF [M]" : "SFX: ON [M]";
+  }
+  function syncBgmButton(): void {
+    btnToggleBgm.textContent = audio.isBgmMuted() ? "BGM: OFF [B]" : "BGM: ON [B]";
+  }
+  syncSfxButton();
+  syncBgmButton();
+
+  function stepWithAudio(dirForTick?: Direction): void {
+    const prevPhase = state.phase;
+    const prevScore = state.score;
+    const prevPellets = state.pelletsRemaining;
+    const prevFright = state.frightenedTimer;
+    const prevGhostsEaten = state.ghostsEatenTotal;
+    const prevFruitsEaten = state.fruitsEatenTotal;
+    const prevExtraLife = state.extraLifeAwarded;
+
+    stepGame(state, dirForTick);
+
+    if (state.pelletsRemaining < prevPellets) {
+      const atePower =
+        state.frightenedTimer > prevFright ||
+        (state.ghostsEatenTotal === prevGhostsEaten &&
+          state.fruitsEatenTotal === prevFruitsEaten &&
+          state.score - prevScore >= 50);
+      if (atePower) {
+        audio.play("eat-power");
+      } else {
+        audio.playEatYoyu();
+      }
+    }
+
+    if (state.ghostsEatenTotal > prevGhostsEaten) {
+      audio.playEatPanda(state.ghostCombo);
+    }
+    if (state.fruitsEatenTotal > prevFruitsEaten) {
+      audio.play("eat-super");
+    }
+    if (!prevExtraLife && state.extraLifeAwarded) {
+      audio.play("extra-life");
+    }
+    if (prevPhase !== "dying" && state.phase === "dying") {
+      audio.play("death");
+    }
+    if (prevPhase !== "game_over" && state.phase === "game_over") {
+      audio.play("game-over");
+    }
+    if (prevPhase !== "level_clear" && state.phase === "level_clear") {
+      audio.play("stage-clear");
+    }
+  }
+
+  let mode: AppMode = "idle";
+  let state: GameState = createInitialState(1337);
+  let liveRun: LiveRunContext | null = null;
+  let replayCtx: ReplayContext | null = null;
+  let localBest = Number(localStorage.getItem(LS_BEST_KEY) || "0") || 0;
+  let lastRenderedLives = -1;
+  let lastAppliedTheme = "";
+
+  inputUsername.value = localStorage.getItem(LS_USER_KEY) || "";
+  hudBest.textContent = String(localBest);
+
+  // Build reusable life icon data URL from frame 0 (clean closed profile) of player sprite
+  const lifeIconUrl = (() => {
+    const c = document.createElement("canvas");
+    c.width = 32;
+    c.height = 32;
+    const cctx = c.getContext("2d")!;
+    cctx.imageSmoothingEnabled = false;
+    cctx.drawImage(assets.player, 0, 0, 32, 32, 0, 0, 32, 32);
+    return c.toDataURL();
+  })();
+
+  function updateHud(): void {
+    const maze = getMazeForLevel(state.level);
+    hudScore.textContent = String(state.score);
+    hudLevel.textContent = `${state.level} · ${maze.theme === "steampunk" ? "YOZAKURA KOUBOOU" : "YOZAKURA RYOKAN"}`;
+    if (maze.theme !== lastAppliedTheme) {
+      lastAppliedTheme = maze.theme;
+      appShell.dataset.theme = maze.theme;
+    }
+    if (mode === "playing" && state.score > localBest) {
+      localBest = state.score;
+      localStorage.setItem(LS_BEST_KEY, String(localBest));
+    }
+    hudBest.textContent = String(localBest);
+
+    if (state.lives !== lastRenderedLives) {
+      lastRenderedLives = state.lives;
+      hudLives.innerHTML = "";
+      const shown = Math.max(0, Math.min(state.lives, 6));
+      for (let i = 0; i < shown; i++) {
+        const img = document.createElement("img");
+        img.src = lifeIconUrl;
+        img.alt = "life";
+        img.className = "life-icon";
+        hudLives.appendChild(img);
+      }
+    }
+  }
+
+  // Toggleable leaderboard panel
+  const isAdminUrl = new URLSearchParams(window.location.search).has("admin") ||
+    new URLSearchParams(window.location.search).has("replay");
+
+  let lbVisible = !isAdminUrl && localStorage.getItem(LS_LB_OPEN) !== "false";
+
+  function applyLbVisibility(): void {
+    lbPanel.classList.toggle("hidden", !lbVisible);
+    btnToggleLb.textContent = lbVisible ? "HIDE RANKS [L]" : "SHOW RANKS [L]";
+    localStorage.setItem(LS_LB_OPEN, String(lbVisible));
+  }
+
+  function renderLeaderboard(entries: LeaderboardEntry[]): void {
+    if (entries.length === 0) {
+      lbBody.innerHTML = '<div class="lb-empty">NO VERIFIED SCORES YET</div>';
+      return;
+    }
+    lbBody.innerHTML = "";
+    for (const entry of entries) {
+      const row = document.createElement("div");
+      row.className = entry.rank <= 5 ? "lb-row top5" : "lb-row";
+
+      const rankEl = document.createElement("span");
+      rankEl.className = "lb-rank";
+      rankEl.textContent = `#${entry.rank}`;
+
+      const userEl = document.createElement("span");
+      userEl.className = "lb-user";
+      userEl.textContent = entry.username;
+      userEl.title = entry.username;
+
+      const scoreCol = document.createElement("div");
+      scoreCol.className = "lb-score-col";
+
+      const scoreEl = document.createElement("span");
+      scoreEl.className = "lb-score";
+      scoreEl.textContent = entry.score.toLocaleString();
+
+      const lvlEl = document.createElement("span");
+      lvlEl.className = "lb-lvl";
+      lvlEl.textContent = `LV ${entry.level}`;
+
+      scoreCol.append(scoreEl, lvlEl);
+      row.append(rankEl, userEl, scoreCol);
+      lbBody.appendChild(row);
+    }
+  }
+
+  async function refreshLeaderboard(): Promise<void> {
+    try {
+      const entries = await fetchLeaderboard();
+      renderLeaderboard(entries);
+    } catch {
+      lbBody.innerHTML = '<div class="lb-empty">LEADERBOARD OFFLINE</div>';
+    }
+  }
+
+  btnToggleBgm.addEventListener("click", () => {
+    audio.toggleBgmMute();
+    syncBgmButton();
+  });
+  btnToggleSfx.addEventListener("click", () => {
+    audio.toggleMute();
+    syncSfxButton();
+  });
+  btnToggleLb.addEventListener("click", () => {
+    audio.unlock();
+    audio.play("ui-click");
+    lbVisible = !lbVisible;
+    applyLbVisibility();
+  });
+  btnHideLb.addEventListener("click", () => {
+    audio.unlock();
+    audio.play("ui-click");
+    lbVisible = false;
+    applyLbVisibility();
+  });
+  btnRefreshLb.addEventListener("click", () => {
+    audio.unlock();
+    audio.play("ui-click");
+    void refreshLeaderboard();
+  });
+
+  // Start a new verified run
+  async function startNewRun(): Promise<void> {
+    audio.unlock();
+    btnStart.disabled = true;
+    btnRetry.disabled = true;
+    startError.classList.add("hidden");
+
+    try {
+      const session = await startServerSession();
+      state = createInitialState(session.seed);
+      liveRun = {
+        token: session.token,
+        seed: session.seed,
+        inputs: [],
+        lastRecordedDir: null,
+        pendingDir: null,
+        submitted: false,
+      };
+      replayCtx = null;
+      mode = "playing";
+      overlayStart.classList.add("hidden");
+      overlayGameOver.classList.add("hidden");
+      replayBar.classList.add("hidden");
+      audio.setBgmPlaying(true);
+      audio.play("start");
+      updateHud();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not connect to server";
+      startError.textContent = `SESSION ERROR: ${msg}`;
+      startError.classList.remove("hidden");
+      overlayStart.classList.remove("hidden");
+      mode = "idle";
+    } finally {
+      btnStart.disabled = false;
+      btnRetry.disabled = false;
+    }
+  }
+
+  function showGameOver(): void {
+    mode = "gameover";
+    audio.setBgmPlaying(false);
+    goScore.textContent = state.score.toLocaleString();
+    goLevel.textContent = String(state.level);
+    goGhosts.textContent = String(state.ghostsEatenTotal);
+    submitStatus.classList.add("hidden");
+    submitStatus.className = "form-status hidden";
+    btnSubmitScore.disabled = false;
+    overlayGameOver.classList.remove("hidden");
+    inputUsername.focus();
+  }
+
+  submitForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!liveRun || liveRun.submitted) return;
+
+    const username = inputUsername.value.trim();
+    if (!username) return;
+
+    btnSubmitScore.disabled = true;
+    submitStatus.textContent = "VERIFYING REPLAY ON SERVER...";
+    submitStatus.className = "form-status";
+
+    try {
+      const res = await submitVerifiedRun(liveRun.token, username, liveRun.inputs);
+      liveRun.submitted = true;
+      localStorage.setItem(LS_USER_KEY, res.username);
+
+      const note = res.improved
+        ? `VERIFIED! #${res.rank} ON BOARD (${res.verifiedScore.toLocaleString()})`
+        : `VERIFIED (${res.verifiedScore.toLocaleString()}) // BEST STAYS ${res.bestScore.toLocaleString()} (#${res.rank})`;
+      submitStatus.textContent = note;
+      submitStatus.className = "form-status ok";
+      await refreshLeaderboard();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Submission failed";
+      submitStatus.textContent = msg.toUpperCase();
+      submitStatus.className = "form-status err";
+      btnSubmitScore.disabled = false;
+    }
+  });
+
+  btnStart.addEventListener("click", () => {
+    void startNewRun();
+  });
+  btnRetry.addEventListener("click", () => {
+    void startNewRun();
+  });
+
+  // Keyboard controls
+  window.addEventListener("keydown", (e) => {
+    const activeTag = document.activeElement?.tagName;
+    if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+
+    if (e.code === "KeyB") {
+      e.preventDefault();
+      audio.toggleBgmMute();
+      syncBgmButton();
+      return;
+    }
+
+    if (e.code === "KeyM") {
+      e.preventDefault();
+      audio.toggleMute();
+      syncSfxButton();
+      return;
+    }
+
+    if (e.code === "KeyL") {
+      e.preventDefault();
+      audio.unlock();
+      audio.play("ui-click");
+      lbVisible = !lbVisible;
+      applyLbVisibility();
+      return;
+    }
+
+    if (mode === "idle" && (e.code === "Enter" || e.code === "Space")) {
+      e.preventDefault();
+      void startNewRun();
+      return;
+    }
+
+    const dir = KEY_TO_DIR[e.code];
+    if (dir && mode === "playing" && liveRun) {
+      e.preventDefault();
+      liveRun.pendingDir = dir;
+    }
+  });
+
+  // --- Admin Audit & Replay Viewer ---
+  function startReplayPlayback(payload: ReplayPayload): void {
+    mode = "replay";
+    liveRun = null;
+    state = createInitialState(payload.seed);
+    replayCtx = {
+      payload,
+      inputIdx: 0,
+      paused: false,
+      speed: 1,
+    };
+    overlayStart.classList.add("hidden");
+    overlayGameOver.classList.add("hidden");
+    replayBar.classList.remove("hidden");
+    modeBadge.classList.remove("hidden");
+    btnReplayPlay.textContent = "PAUSE";
+    btnReplaySpeed.textContent = "1X";
+    replayInfo.textContent = `${payload.username} // VERIFIED ${payload.score.toLocaleString()} (LV ${payload.level})`;
+    audio.unlock();
+    audio.setBgmPlaying(true);
+    updateHud();
+  }
+
+  function renderAdminRuns(entries: AdminRunEntry[], adminKey: string): void {
+    const ipCounts = new Map<string, number>();
+    for (const row of entries) {
+      ipCounts.set(row.ipHash, (ipCounts.get(row.ipHash) ?? 0) + 1);
+    }
+
+    adminRunsList.innerHTML = "";
+    if (entries.length === 0) {
+      adminRunsList.innerHTML = '<div class="lb-empty">NO RUNS RECORDED</div>';
+      return;
+    }
+
+    for (const row of entries) {
+      const isDupIp = (ipCounts.get(row.ipHash) ?? 0) > 1;
+      const card = document.createElement("div");
+      card.className = isDupIp ? "admin-row dup-ip" : "admin-row";
+
+      const top = document.createElement("div");
+      top.className = "admin-row-top";
+
+      const title = document.createElement("span");
+      title.textContent = `#${row.rank} ${row.username} - ${row.score.toLocaleString()}`;
+
+      const actions = document.createElement("div");
+      actions.className = "admin-row-actions";
+
+      const watchBtn = document.createElement("button");
+      watchBtn.className = "px-btn px-btn-sm";
+      watchBtn.type = "button";
+      watchBtn.textContent = "WATCH";
+      watchBtn.addEventListener("click", async () => {
+        adminStatus.textContent = `LOADING REPLAY ${row.username}...`;
+        adminStatus.className = "form-status";
+        try {
+          const payload = await fetchReplay(row.runId, adminKey);
+          adminStatus.classList.add("hidden");
+          startReplayPlayback(payload);
+        } catch (err) {
+          adminStatus.textContent = err instanceof Error ? err.message : "Failed to load replay";
+          adminStatus.className = "form-status err";
+        }
+      });
+
+      const delRunBtn = document.createElement("button");
+      delRunBtn.className = "px-btn px-btn-sm px-btn-danger";
+      delRunBtn.type = "button";
+      delRunBtn.textContent = "DEL RUN";
+      delRunBtn.addEventListener("click", async () => {
+        if (!window.confirm(`Delete this run (${row.score.toLocaleString()}) for ${row.username}?`)) {
+          return;
+        }
+        adminStatus.textContent = `DELETING RUN FOR ${row.username}...`;
+        adminStatus.className = "form-status";
+        try {
+          const res = await deleteAdminRun(row.runId, adminKey);
+          const note =
+            res.revertedToScore !== null
+              ? `DELETED RUN // REVERTED TO ${res.revertedToScore.toLocaleString()}`
+              : `DELETED RUN // REMOVED ${row.username} FROM BOARD`;
+          adminStatus.textContent = note;
+          adminStatus.className = "form-status ok";
+          await Promise.all([loadAdminDashboard(), refreshLeaderboard()]);
+        } catch (err) {
+          adminStatus.textContent = err instanceof Error ? err.message : "Delete failed";
+          adminStatus.className = "form-status err";
+        }
+      });
+
+      const delUserBtn = document.createElement("button");
+      delUserBtn.className = "px-btn px-btn-sm px-btn-danger";
+      delUserBtn.type = "button";
+      delUserBtn.textContent = "DEL USER";
+      delUserBtn.addEventListener("click", async () => {
+        if (!window.confirm(`Delete ALL runs and leaderboard entry for ${row.username}?`)) {
+          return;
+        }
+        adminStatus.textContent = `DELETING USER ${row.username}...`;
+        adminStatus.className = "form-status";
+        try {
+          const res = await deleteAdminUser(row.username, adminKey);
+          adminStatus.textContent = `DELETED ${row.username} (${res.deletedRuns} RUNS)`;
+          adminStatus.className = "form-status ok";
+          await Promise.all([loadAdminDashboard(), refreshLeaderboard()]);
+        } catch (err) {
+          adminStatus.textContent = err instanceof Error ? err.message : "Delete failed";
+          adminStatus.className = "form-status err";
+        }
+      });
+
+      actions.append(watchBtn, delRunBtn, delUserBtn);
+      top.append(title);
+
+      const simSec = (row.totalTicks / LOGIC_TPS).toFixed(1);
+      const wallSec = (row.elapsedMs / 1000).toFixed(1);
+      const meta = document.createElement("div");
+      meta.className = "admin-row-meta";
+      meta.textContent = `SIM ${simSec}s / WALL ${wallSec}s | IP:${row.ipHash}${isDupIp ? " (SHARED!)" : ""}`;
+
+      card.append(top, meta, actions);
+      adminRunsList.appendChild(card);
+    }
+  }
+
+  async function loadAdminDashboard(): Promise<void> {
+    const key = inputAdminKey.value.trim();
+    if (!key) return;
+    sessionStorage.setItem(SS_ADMIN_KEY, key);
+    adminStatus.textContent = "LOADING AUDIT DATA...";
+    adminStatus.className = "form-status";
+    try {
+      const entries = await fetchAdminRuns(key);
+      adminStatus.textContent = `LOADED ${entries.length} VERIFIED RUNS`;
+      adminStatus.className = "form-status ok";
+      renderAdminRuns(entries, key);
+    } catch (err) {
+      adminStatus.textContent = err instanceof Error ? err.message : "Auth failed";
+      adminStatus.className = "form-status err";
+    }
+  }
+
+  btnReplayPlay.addEventListener("click", () => {
+    if (!replayCtx) return;
+    replayCtx.paused = !replayCtx.paused;
+    btnReplayPlay.textContent = replayCtx.paused ? "PLAY" : "PAUSE";
+    audio.setBgmPlaying(!replayCtx.paused);
+  });
+
+  const SPEED_STEPS = [1, 2, 4, 8];
+  btnReplaySpeed.addEventListener("click", () => {
+    if (!replayCtx) return;
+    const idx = SPEED_STEPS.indexOf(replayCtx.speed);
+    replayCtx.speed = SPEED_STEPS[(idx + 1) % SPEED_STEPS.length];
+    btnReplaySpeed.textContent = `${replayCtx.speed}X`;
+  });
+
+  btnReplayRestart.addEventListener("click", () => {
+    if (!replayCtx) return;
+    startReplayPlayback(replayCtx.payload);
+  });
+
+  btnReplayExit.addEventListener("click", () => {
+    replayCtx = null;
+    mode = "idle";
+    audio.setBgmPlaying(false);
+    replayBar.classList.add("hidden");
+    overlayStart.classList.remove("hidden");
+    state = createInitialState(1337);
+    updateHud();
+  });
+
+  if (isAdminUrl) {
+    modeBadge.classList.remove("hidden");
+    adminPanel.classList.remove("hidden");
+    const savedKey = sessionStorage.getItem(SS_ADMIN_KEY) || "";
+    const params = new URLSearchParams(window.location.search);
+    const urlKey = params.get("key") || savedKey;
+    if (urlKey) {
+      inputAdminKey.value = urlKey;
+    }
+
+    btnAdminLogin.addEventListener("click", () => {
+      void loadAdminDashboard();
+    });
+    btnAdminRefresh.addEventListener("click", () => {
+      void loadAdminDashboard();
+    });
+
+    const directReplayId = params.get("replay");
+    if (urlKey) {
+      void loadAdminDashboard();
+      if (directReplayId) {
+        fetchReplay(directReplayId, urlKey)
+          .then((payload) => startReplayPlayback(payload))
+          .catch((err) => {
+            adminStatus.textContent = err instanceof Error ? err.message : "Replay load failed";
+            adminStatus.className = "form-status err";
+          });
+      }
+    }
+  }
+
+  applyLbVisibility();
+  updateHud();
+  void refreshLeaderboard();
+
+  // Fixed-timestep simulation loop (30 Hz logic, 60+ fps interpolated rendering)
+  let lastFrame = performance.now();
+  let accumulator = 0;
+
+  function frame(now: number): void {
+    const dt = Math.min(100, now - lastFrame);
+    lastFrame = now;
+
+    if (mode === "playing" && liveRun) {
+      accumulator += dt;
+      while (accumulator >= TICK_MS && state.phase !== "game_over") {
+        accumulator -= TICK_MS;
+        const upcomingTick = state.tick + 1;
+        let dirForTick: Direction | undefined;
+
+        if (liveRun.pendingDir && liveRun.pendingDir !== liveRun.lastRecordedDir) {
+          dirForTick = liveRun.pendingDir;
+          liveRun.lastRecordedDir = dirForTick;
+          liveRun.inputs.push([upcomingTick, dirForTick]);
+        }
+
+        stepWithAudio(dirForTick);
+      }
+
+      updateHud();
+      if (state.phase === "game_over") {
+        accumulator = 0;
+        showGameOver();
+      }
+    } else if (mode === "replay" && replayCtx && !replayCtx.paused) {
+      accumulator += dt * replayCtx.speed;
+      while (accumulator >= TICK_MS && state.phase !== "game_over") {
+        accumulator -= TICK_MS;
+        const upcomingTick = state.tick + 1;
+        let dirForTick: Direction | undefined;
+        const inputs = replayCtx.payload.inputs;
+
+        while (replayCtx.inputIdx < inputs.length && inputs[replayCtx.inputIdx][0] <= upcomingTick) {
+          dirForTick = inputs[replayCtx.inputIdx][1];
+          replayCtx.inputIdx++;
+        }
+
+        stepWithAudio(dirForTick);
+      }
+
+      replayTick.textContent = `TICK ${state.tick} / ${replayCtx.payload.totalTicks}`;
+      updateHud();
+      if (state.phase === "game_over") {
+        replayCtx.paused = true;
+        audio.setBgmPlaying(false);
+        btnReplayPlay.textContent = "DONE";
+      }
+    } else {
+      accumulator = 0;
+    }
+
+    const alpha = mode === "playing" || (mode === "replay" && replayCtx && !replayCtx.paused)
+      ? Math.min(1, accumulator / TICK_MS)
+      : 1;
+    renderer.render(state, alpha);
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+bootstrap().catch((err) => {
+  console.error("Failed to initialize Pacyuu:", err);
+});

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PACYUU</title>
+    <meta
+      name="description"
+      content="Arcade Pac-Man starring Yuura across Yozakura Ryokan & Yozakura Kouboou — Top 5 verified leaderboard."
+    />
+    <meta name="theme-color" content="#fe682b" />
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="PACYUU" />
+    <meta
+      property="og:description"
+      content="4 rotating arcade maps across Yozakura Ryokan & Yozakura Kouboou. Chase YoYu, dodge the red pandas, and claim a Top 5 spot."
+    />
+    <meta property="og:image" content="/og-preview.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="PACYUU" />
+    <meta
+      name="twitter:description"
+      content="4 rotating arcade maps across Yozakura Ryokan & Yozakura Kouboou. Chase YoYu, dodge the red pandas, and claim a Top 5 spot."
+    />
+    <meta name="twitter:image" content="/og-preview.png" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DotGothic16&family=Press+Start+2P&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <header class="top-bar">
+        <div class="brand">
+          <span class="brand-title">PACYUU</span>
+          <span id="mode-badge" class="mode-badge hidden">AUDIT</span>
+        </div>
+
+        <div class="hud-stats">
+          <div class="stat-box">
+            <span class="stat-label">SCORE</span>
+            <span id="hud-score" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">BEST</span>
+            <span id="hud-best" class="stat-value">0</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">STAGE</span>
+            <span id="hud-level" class="stat-value">1 · YOZAKURA RYOKAN</span>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">LIVES</span>
+            <div id="hud-lives" class="lives-strip" aria-label="Lives"></div>
+          </div>
+        </div>
+
+        <div class="top-actions">
+          <button id="btn-toggle-bgm" class="px-btn" type="button" title="Toggle Background Music (B)">
+            BGM: ON [B]
+          </button>
+          <button id="btn-toggle-sfx" class="px-btn" type="button" title="Toggle Sound Effects (M)">
+            SFX: ON [M]
+          </button>
+          <button id="btn-toggle-lb" class="px-btn" type="button" title="Toggle Leaderboard (L)">
+            RANKS [L]
+          </button>
+        </div>
+      </header>
+
+      <main class="stage">
+        <section class="board-column">
+          <div class="canvas-frame">
+            <canvas id="game-canvas" width="448" height="496"></canvas>
+
+            <div id="overlay-start" class="canvas-overlay">
+              <div class="overlay-card">
+                <h1 class="overlay-title">PACYUU</h1>
+                <p class="overlay-sub">4 ROTATING MAPS // YOZAKURA RYOKAN &amp; YOZAKURA KOUBOOU</p>
+                <div class="controls-hint">
+                  <span>MOVE: ARROWS / WASD</span>
+                  <span>RANKS: L // SFX: M // BGM: B</span>
+                </div>
+                <button id="btn-start" class="px-btn px-btn-primary" type="button">
+                  START RUN
+                </button>
+                <p id="start-error" class="form-error hidden"></p>
+              </div>
+            </div>
+
+            <div id="overlay-gameover" class="canvas-overlay hidden">
+              <div class="overlay-card">
+                <h2 class="overlay-title danger">GAME OVER</h2>
+                <div class="summary-grid">
+                  <div>
+                    <span class="summary-label">SCORE</span>
+                    <span id="go-score" class="summary-val">0</span>
+                  </div>
+                  <div>
+                    <span class="summary-label">LEVEL</span>
+                    <span id="go-level" class="summary-val">1</span>
+                  </div>
+                  <div>
+                    <span class="summary-label">GALIH</span>
+                    <span id="go-ghosts" class="summary-val">0</span>
+                  </div>
+                </div>
+
+                <form id="submit-form" class="submit-form">
+                  <label for="input-username" class="form-label">ENTER USERNAME TO SUBMIT</label>
+                  <input
+                    id="input-username"
+                    class="px-input"
+                    type="text"
+                    maxlength="20"
+                    autocomplete="username"
+                    placeholder="your_handle"
+                    required
+                  />
+                  <div class="form-actions">
+                    <button id="btn-submit-score" class="px-btn px-btn-primary" type="submit">
+                      SUBMIT SCORE
+                    </button>
+                    <button id="btn-retry" class="px-btn" type="button">
+                      PLAY AGAIN
+                    </button>
+                  </div>
+                  <p id="submit-status" class="form-status hidden"></p>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <div id="replay-bar" class="replay-bar hidden">
+            <div class="replay-meta">
+              <span id="replay-info">REPLAY</span>
+              <span id="replay-tick">TICK 0 / 0</span>
+            </div>
+            <div class="replay-controls">
+              <button id="btn-replay-play" class="px-btn" type="button">PAUSE</button>
+              <button id="btn-replay-speed" class="px-btn" type="button">1X</button>
+              <button id="btn-replay-restart" class="px-btn" type="button">RESTART</button>
+              <button id="btn-replay-exit" class="px-btn" type="button">EXIT</button>
+            </div>
+          </div>
+        </section>
+
+        <aside id="leaderboard-panel" class="side-panel">
+          <div class="panel-header">
+            <span class="panel-title">LEADERBOARD</span>
+            <div class="panel-header-actions">
+              <button id="btn-refresh-lb" class="px-btn px-btn-sm" type="button">REFRESH</button>
+              <button id="btn-hide-lb" class="px-btn px-btn-sm" type="button">HIDE</button>
+            </div>
+          </div>
+          <p class="panel-note">TOP 5 QUALIFY FOR REWARD // BEST PER USER</p>
+          <div id="leaderboard-body" class="lb-list">
+            <div class="lb-empty">LOADING...</div>
+          </div>
+        </aside>
+
+        <aside id="admin-panel" class="side-panel admin-panel hidden">
+          <div class="panel-header">
+            <span class="panel-title">ADMIN AUDIT</span>
+            <button id="btn-admin-refresh" class="px-btn px-btn-sm" type="button">LOAD</button>
+          </div>
+          <div class="admin-auth">
+            <input
+              id="input-admin-key"
+              class="px-input"
+              type="password"
+              placeholder="ADMIN_KEY"
+            />
+            <button id="btn-admin-login" class="px-btn px-btn-primary px-btn-sm" type="button">
+              UNLOCK
+            </button>
+          </div>
+          <p id="admin-status" class="form-status hidden"></p>
+          <div id="admin-runs-list" class="lb-list"></div>
+        </aside>
+      </main>
+    </div>
+
+    <script type="module" src="/src/client/main.ts"></script>
+  </body>
+</html>
