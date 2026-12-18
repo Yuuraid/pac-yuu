@@ -14,16 +14,6 @@ npm run dev
 - Play: `http://localhost:5173/`
 - Admin audit, replay viewer & moderation (`DEL RUN` / `DEL USER`): `http://localhost:5173/?admin=1` (default dev admin key: `dev-admin-key`, or set `ADMIN_KEY` in `.env`)
 
-## Replacing Placeholder Pixel Art
-
-See [ASSETS.md](./ASSETS.md) for exact filenames and pixel dimensions (`16x16` tiles, `32x32` character sprites, `96x32` 3-frame player sheet, or optional `448x496` full `map.png`).
-
-To regenerate the default placeholder PNGs at any time:
-
-```bash
-npm run gen:assets
-```
-
 ## Deploying to Netlify + Turso
 
 1. Create a free database on [Turso](https://turso.tech/) and copy its `libsql://...` URL and auth token.
