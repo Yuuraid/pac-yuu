@@ -98,6 +98,7 @@ function createInitialGhosts(level: number, globalMode: "scatter" | "chase"): Gh
       dir: "L",
       mode: globalMode,
       pendingReverse: false,
+      frightenedOnExit: false,
       houseTimer: 0,
       releaseDots: 0,
     },
@@ -110,6 +111,7 @@ function createInitialGhosts(level: number, globalMode: "scatter" | "chase"): Gh
       dir: "U",
       mode: "house",
       pendingReverse: false,
+      frightenedOnExit: false,
       houseTimer: 15,
       releaseDots: 0,
     },
@@ -122,6 +124,7 @@ function createInitialGhosts(level: number, globalMode: "scatter" | "chase"): Gh
       dir: "U",
       mode: "house",
       pendingReverse: false,
+      frightenedOnExit: false,
       houseTimer: inkyTimer,
       releaseDots: inkyDots,
     },
@@ -134,6 +137,7 @@ function createInitialGhosts(level: number, globalMode: "scatter" | "chase"): Gh
       dir: "U",
       mode: "house",
       pendingReverse: false,
+      frightenedOnExit: false,
       houseTimer: clydeTimer,
       releaseDots: clydeDots,
     },
@@ -230,6 +234,7 @@ function updateModeTimers(state: GameState): void {
     if (state.frightenedTimer === 0) {
       state.ghostCombo = 0;
       for (const ghost of state.ghosts) {
+        ghost.frightenedOnExit = false;
         if (ghost.mode === "frightened") {
           ghost.mode = state.globalMode;
         }
@@ -536,8 +541,13 @@ function moveGhost(state: GameState, maze: MazeDefinition, ghost: GhostState): v
     if (ghost.y > GHOST_HOUSE_EXIT_Y) {
       ghost.y = Math.max(GHOST_HOUSE_EXIT_Y, ghost.y - speed);
       ghost.dir = "U";
+      // Inside `if (ghost.mode === "leaving")` when reaching the door:
       if (ghost.y === GHOST_HOUSE_EXIT_Y) {
-        ghost.mode = state.frightenedTimer > 0 ? "frightened" : state.globalMode;
+        ghost.mode =
+          ghost.frightenedOnExit && state.frightenedTimer > 0
+            ? "frightened"
+            : state.globalMode;
+        ghost.frightenedOnExit = false;
         ghost.dir = "L";
         ghost.pendingReverse = false;
       }
@@ -559,6 +569,7 @@ function moveGhost(state: GameState, maze: MazeDefinition, ghost: GhostState): v
       ghost.mode = "leaving";
       ghost.dir = "U";
       ghost.pendingReverse = false;
+      ghost.frightenedOnExit = false;
     }
     return;
   }
@@ -584,6 +595,8 @@ function moveGhost(state: GameState, maze: MazeDefinition, ghost: GhostState): v
       if (ghost.y === GHOST_HOUSE_HOME_Y) {
         ghost.mode = "leaving";
         ghost.dir = "U";
+        ghost.pendingReverse = false;
+        ghost.frightenedOnExit = false;
       }
       break;
     }
@@ -655,7 +668,9 @@ function consumePelletAt(state: GameState, maze: MazeDefinition, tx: number, ty:
           ghost.pendingReverse = true;
         } else if (ghost.mode === "frightened") {
           ghost.pendingReverse = true;
-        }
+        } else if (ghost.mode === "house" || ghost.mode === "leaving") {
+          ghost.frightenedOnExit = true;
+  }
       }
     } else {
       // Classic high-level rule: power pellet reverses ghosts without making them edible
@@ -772,6 +787,7 @@ function handleGhostCollisions(state: GameState): void {
         });
         ghost.mode = "eaten";
         ghost.pendingReverse = false;
+        ghost.frightenedOnExit = false;
       } else {
         state.phase = "dying";
         state.phaseTimer = DYING_TICKS;

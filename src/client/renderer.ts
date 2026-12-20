@@ -443,10 +443,14 @@ export class GameRenderer {
     const gx = Math.round(this.subToPx(this.lerpSub(ghost.prevX, ghost.x, alpha)));
     const gy = Math.round(this.subToPx(this.lerpSub(ghost.prevY, ghost.y, alpha)));
 
+    const isFrightened =
+      ghost.mode === "frightened" ||
+      (ghost.frightenedOnExit && state.frightenedTimer > 0);
+
     let sprite: HTMLImageElement;
     if (ghost.mode === "eaten") {
       sprite = this.assets.eaten;
-    } else if (ghost.mode === "frightened") {
+    } else if (isFrightened) {
       const flashing = state.frightenedTimer <= 60 && Math.floor(state.tick / 4) % 2 === 0;
       sprite = flashing ? this.assets.frightenedFlash : this.assets.frightened;
     } else {
@@ -455,7 +459,7 @@ export class GameRenderer {
 
     ctx.save();
     ctx.translate(gx, gy);
-    if (ghost.dir === "L" && ghost.mode !== "frightened") {
+    if (ghost.dir === "L" && !isFrightened) {
       ctx.scale(-1, 1);
     }
     ctx.drawImage(sprite, -SPRITE_PX / 2, -SPRITE_PX / 2, SPRITE_PX, SPRITE_PX);

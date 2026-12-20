@@ -34,6 +34,8 @@ export interface GhostState {
   mode: GhostMode;
   /** True when global mode flip requests a 180-degree reversal at next opportunity. */
   pendingReverse: boolean;
+  /** True only if a Power Pellet was eaten while this ghost was already in the house/leaving. */
+  frightenedOnExit: boolean;
   /** Ticks remaining before exiting house if dot threshold not yet met. */
   houseTimer: number;
   /** Dot count required in current level for release. */
