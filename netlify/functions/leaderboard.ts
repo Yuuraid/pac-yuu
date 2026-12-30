@@ -1,19 +1,31 @@
-import type { Config } from "@netlify/functions";
+import type { Config, Context } from "@netlify/functions";
 import { getDb } from "./_lib/db";
-import { getPlayerCookieKey, hashPlayerKey, jsonResponse } from "./_lib/security";
+import { allowRequest, RATE_LIMITS, RATE_LIMIT_MESSAGE, RATE_WINDOW_MS } from "./_lib/rateLimit";
+import {
+  getClientIp,
+  getPlayerCookieKey,
+  hashIp,
+  hashPlayerKey,
+  jsonResponse,
+} from "./_lib/security";
 
-export default async function handler(req: Request): Promise<Response> {
+export default async function handler(req: Request, context?: Partial<Context>): Promise<Response> {
   if (req.method !== "GET") {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
 
   try {
     const db = await getDb();
+    const ipHash = hashIp(getClientIp(req, context?.ip));
+    if (!(await allowRequest(db, `leaderboard:ip:${ipHash}`, RATE_LIMITS.leaderboardPerIp, RATE_WINDOW_MS))) {
+      return jsonResponse({ error: RATE_LIMIT_MESSAGE }, 429);
+    }
+
     const res = await db.execute(
       `SELECT username, public_tag, score, level, updated_at
        FROM leaderboard
        WHERE owner_hash IS NOT NULL
-       ORDER BY score DESC, updated_at ASC
+       ORDER BY score DESC, updated_at ASC, username_norm ASC
        LIMIT 25`
     );
 
@@ -37,7 +49,7 @@ export default async function handler(req: Request): Promise<Response> {
     } | null = null;
     if (playerKey) {
       const mine = await db.execute({
-        sql: `SELECT username, public_tag, score, level, updated_at
+        sql: `SELECT username, username_norm, public_tag, score, level, updated_at
               FROM leaderboard
               WHERE owner_hash = ? LIMIT 1`,
         args: [hashPlayerKey(playerKey)],
@@ -46,10 +58,13 @@ export default async function handler(req: Request): Promise<Response> {
         const row = mine.rows[0];
         const score = Number(row.score);
         const updatedAt = Number(row.updated_at);
+        const norm = String(row.username_norm);
         const rankRes = await db.execute({
           sql: `SELECT COUNT(*) + 1 AS rank FROM leaderboard
-                WHERE owner_hash IS NOT NULL AND (score > ? OR (score = ? AND updated_at < ?))`,
-          args: [score, score, updatedAt],
+                WHERE owner_hash IS NOT NULL AND (
+                  score > ? OR (score = ? AND (updated_at < ? OR (updated_at = ? AND username_norm < ?)))
+                )`,
+          args: [score, score, updatedAt, updatedAt, norm],
         });
         me = {
           rank: Number(rankRes.rows[0].rank),

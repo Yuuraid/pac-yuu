@@ -3,6 +3,7 @@ import type { Config, Context } from "@netlify/functions";
 import { LOGIC_TPS } from "../../src/shared/constants";
 import { replayInputs, validateInputEvents } from "../../src/shared/engine";
 import { getDb } from "./_lib/db";
+import { allowRequest, RATE_LIMITS, RATE_LIMIT_MESSAGE, RATE_WINDOW_MS } from "./_lib/rateLimit";
 import {
   buildPlayerCookie,
   createPlayerKey,
@@ -23,6 +24,7 @@ interface SubmitBody {
   token?: unknown;
   username?: unknown;
   inputs?: unknown;
+  confirmRename?: unknown;
 }
 
 export default async function handler(req: Request, context?: Partial<Context>): Promise<Response> {
@@ -62,12 +64,25 @@ export default async function handler(req: Request, context?: Partial<Context>):
   const playerKey = cookieKey ?? createPlayerKey();
   const ownerHash = hashPlayerKey(playerKey);
   const publicTag = publicTagFromOwnerHash(ownerHash);
+  const ipHash = hashIp(getClientIp(req, context?.ip));
   const playerHeaders: Record<string, string> | undefined = cookieKey
     ? undefined
     : { "set-cookie": buildPlayerCookie(playerKey) };
 
   try {
     const db = await getDb();
+
+    if (
+      !(await allowRequest(db, `submit:ip:${ipHash}`, RATE_LIMITS.submitPerIp, RATE_WINDOW_MS)) ||
+      !(await allowRequest(
+        db,
+        `submit:owner:${ownerHash}`,
+        RATE_LIMITS.submitPerOwner,
+        RATE_WINDOW_MS
+      ))
+    ) {
+      return jsonResponse({ error: RATE_LIMIT_MESSAGE }, 429, playerHeaders);
+    }
 
     // Reject duplicate submission of the same session token
     const existingSession = await db.execute({
@@ -80,7 +95,7 @@ export default async function handler(req: Request, context?: Partial<Context>):
 
     // Names are registered to one owner; legacy rows without an owner stay claimable
     const existingName = await db.execute({
-      sql: "SELECT owner_hash FROM leaderboard WHERE username_norm = ? LIMIT 1",
+      sql: "SELECT owner_hash, score FROM leaderboard WHERE username_norm = ? LIMIT 1",
       args: [userCheck.norm],
     });
     if (existingName.rows.length > 0) {
@@ -90,16 +105,22 @@ export default async function handler(req: Request, context?: Partial<Context>):
       }
     }
 
-    // One leaderboard entry per player, even across different names
+    // One leaderboard entry per player; switching names requires explicit confirmation
     const existingOwn = await db.execute({
-      sql: "SELECT username, public_tag FROM leaderboard WHERE owner_hash = ? AND username_norm != ? LIMIT 1",
+      sql: `SELECT username, public_tag, score, level, run_id, updated_at
+            FROM leaderboard
+            WHERE owner_hash = ? AND username_norm != ? LIMIT 1`,
       args: [ownerHash, userCheck.norm],
     });
-    if (existingOwn.rows.length > 0) {
-      const held = existingOwn.rows[0];
+    const ownOther = existingOwn.rows.length > 0 ? existingOwn.rows[0] : null;
+    if (ownOther && body.confirmRename !== true) {
+      const heldLabel = `${String(ownOther.username)}#${String(ownOther.public_tag)}`;
       return jsonResponse(
         {
-          error: `You already hold an entry as ${String(held.username)}#${String(held.public_tag)}`,
+          error: `You previously submitted as ${heldLabel}. Change your registered name to ${userCheck.username}?`,
+          code: "NAME_CHANGE_REQUIRED",
+          currentName: heldLabel,
+          currentScore: Number(ownOther.score),
         },
         409
       );
@@ -119,67 +140,82 @@ export default async function handler(req: Request, context?: Partial<Context>):
     }
 
     const runId = randomUUID();
-    const ipHash = hashIp(getClientIp(req, context?.ip));
     const inputsJson = JSON.stringify(inputCheck.inputs);
+    const isRename = ownOther !== null;
 
-    const prevBestRes = await db.execute({
-      sql: "SELECT score FROM leaderboard WHERE username_norm = ? LIMIT 1",
-      args: [userCheck.norm],
-    });
-    const prevBest = prevBestRes.rows.length > 0 ? Number(prevBestRes.rows[0].score) : null;
+    const sameNameRow = existingName.rows.length > 0 ? existingName.rows[0] : null;
+    const prevBest = ownOther
+      ? Number(ownOther.score)
+      : sameNameRow && sameNameRow.owner_hash !== null && String(sameNameRow.owner_hash) === ownerHash
+        ? Number(sameNameRow.score)
+        : null;
 
-    await db.batch(
-      [
-        {
-          sql: `INSERT INTO runs (
-            id, session_id, username, username_norm, owner_hash, score, level, total_ticks,
-            ghosts_eaten, fruits_eaten, seed, inputs_json, ip_hash, elapsed_ms, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          args: [
-            runId,
-            session.sessionId,
-            userCheck.username,
-            userCheck.norm,
-            ownerHash,
-            replay.score,
-            replay.level,
-            replay.totalTicks,
-            replay.ghostsEaten,
-            replay.fruitsEaten,
-            session.seed,
-            inputsJson,
-            ipHash,
-            elapsedMs,
-            now,
-          ],
-        },
-        {
-          sql: `INSERT INTO leaderboard (username_norm, username, public_tag, owner_hash, score, level, run_id, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(username_norm) DO UPDATE SET
-              username = excluded.username,
-              public_tag = excluded.public_tag,
-              owner_hash = excluded.owner_hash,
-              score = excluded.score,
-              level = excluded.level,
-              run_id = excluded.run_id,
-              updated_at = excluded.updated_at
-            WHERE (leaderboard.owner_hash = excluded.owner_hash AND excluded.score > leaderboard.score)
-               OR leaderboard.owner_hash IS NULL`,
-          args: [
-            userCheck.norm,
-            userCheck.username,
-            publicTag,
-            ownerHash,
-            replay.score,
-            replay.level,
-            runId,
-            now,
-          ],
-        },
+    // A lower-scoring run under a new name just renames the player's existing entry
+    const keepOldBest = ownOther !== null && replay.score <= Number(ownOther.score);
+    const finalScore = keepOldBest ? Number(ownOther!.score) : replay.score;
+    const finalLevel = keepOldBest ? Number(ownOther!.level) : replay.level;
+    const finalRunId = keepOldBest ? String(ownOther!.run_id) : runId;
+    const finalUpdatedAt = keepOldBest ? Number(ownOther!.updated_at) : now;
+
+    const statements = [
+      {
+        sql: `INSERT INTO runs (
+          id, session_id, username, username_norm, owner_hash, score, level, total_ticks,
+          ghosts_eaten, fruits_eaten, seed, inputs_json, ip_hash, elapsed_ms, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        args: [
+          runId,
+          session.sessionId,
+          userCheck.username,
+          userCheck.norm,
+          ownerHash,
+          replay.score,
+          replay.level,
+          replay.totalTicks,
+          replay.ghostsEaten,
+          replay.fruitsEaten,
+          session.seed,
+          inputsJson,
+          ipHash,
+          elapsedMs,
+          now,
+        ],
+      },
+    ];
+
+    if (isRename) {
+      statements.push({
+        sql: "DELETE FROM leaderboard WHERE owner_hash = ? AND username_norm != ?",
+        args: [ownerHash, userCheck.norm],
+      });
+    }
+
+    statements.push({
+      sql: `INSERT INTO leaderboard (username_norm, username, public_tag, owner_hash, score, level, run_id, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(username_norm) DO UPDATE SET
+          username = excluded.username,
+          public_tag = excluded.public_tag,
+          owner_hash = excluded.owner_hash,
+          score = excluded.score,
+          level = excluded.level,
+          run_id = excluded.run_id,
+          updated_at = excluded.updated_at
+        WHERE (leaderboard.owner_hash = excluded.owner_hash AND excluded.score > leaderboard.score)
+           OR leaderboard.owner_hash IS NULL`,
+      args: [
+        userCheck.norm,
+        userCheck.username,
+        publicTag,
+        ownerHash,
+        finalScore,
+        finalLevel,
+        finalRunId,
+        finalUpdatedAt,
       ],
-      "write"
-    );
+    });
+
+    await db.batch(statements, "write");
 
     const updatedRes = await db.execute({
       sql: "SELECT owner_hash, public_tag, score, level, updated_at FROM leaderboard WHERE username_norm = ? LIMIT 1",
@@ -194,8 +230,10 @@ export default async function handler(req: Request, context?: Partial<Context>):
 
     const rankRes = await db.execute({
       sql: `SELECT COUNT(*) + 1 AS rank FROM leaderboard
-        WHERE owner_hash IS NOT NULL AND (score > ? OR (score = ? AND updated_at < ?))`,
-      args: [bestScore, bestScore, updatedAt],
+        WHERE owner_hash IS NOT NULL AND (
+          score > ? OR (score = ? AND (updated_at < ? OR (updated_at = ? AND username_norm < ?)))
+        )`,
+      args: [bestScore, bestScore, updatedAt, updatedAt, userCheck.norm],
     });
     const rank = Number(rankRes.rows[0].rank);
 
@@ -219,6 +257,9 @@ export default async function handler(req: Request, context?: Partial<Context>):
     const msg = err instanceof Error ? err.message : "";
     if (msg.includes("UNIQUE") && msg.includes("session_id")) {
       return jsonResponse({ error: "This run has already been submitted" }, 409);
+    }
+    if (msg.includes("UNIQUE") && msg.includes("username_norm")) {
+      return jsonResponse({ error: "That username is already registered. Pick another name." }, 409);
     }
     if (msg.includes("UNIQUE") && msg.includes("owner_hash")) {
       return jsonResponse({ error: "You already hold a leaderboard entry" }, 409);

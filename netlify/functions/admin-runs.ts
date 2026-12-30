@@ -24,39 +24,76 @@ export default async function handler(req: Request): Promise<Response> {
 
       if (username) {
         const norm = normalizeUsernameKey(username);
-        const delRuns = await db.execute({
-          sql: "DELETE FROM runs WHERE username_norm = ?",
+        const lbRes = await db.execute({
+          sql: "SELECT owner_hash FROM leaderboard WHERE username_norm = ? LIMIT 1",
           args: [norm],
         });
-        await db.execute({
-          sql: "DELETE FROM leaderboard WHERE username_norm = ?",
-          args: [norm],
-        });
+        const owner =
+          lbRes.rows.length > 0 && lbRes.rows[0].owner_hash !== null
+            ? String(lbRes.rows[0].owner_hash)
+            : null;
+
+        let deletedRuns: number;
+        if (owner) {
+          const delRuns = await db.execute({
+            sql: "DELETE FROM runs WHERE owner_hash = ? OR username_norm = ?",
+            args: [owner, norm],
+          });
+          await db.execute({
+            sql: "DELETE FROM leaderboard WHERE owner_hash = ? OR username_norm = ?",
+            args: [owner, norm],
+          });
+          deletedRuns = delRuns.rowsAffected;
+        } else {
+          const delRuns = await db.execute({
+            sql: "DELETE FROM runs WHERE username_norm = ?",
+            args: [norm],
+          });
+          await db.execute({
+            sql: "DELETE FROM leaderboard WHERE username_norm = ?",
+            args: [norm],
+          });
+          deletedRuns = delRuns.rowsAffected;
+        }
+
         return jsonResponse({
           ok: true,
           mode: "user",
           usernameNorm: norm,
-          deletedRuns: delRuns.rowsAffected,
+          deletedRuns,
           revertedToScore: null,
         });
       }
 
       // Single-run delete: remove run, then fall back leaderboard to next-highest verified run
       const found = await db.execute({
-        sql: "SELECT username_norm FROM runs WHERE id = ? LIMIT 1",
+        sql: "SELECT username_norm, owner_hash FROM runs WHERE id = ? LIMIT 1",
         args: [runId!],
       });
       if (found.rows.length === 0) {
         return jsonResponse({ error: "Run not found" }, 404);
       }
 
-      const norm = String(found.rows[0].username_norm);
-      const currentLb = await db.execute({
-        sql: "SELECT public_tag, owner_hash FROM leaderboard WHERE username_norm = ? LIMIT 1",
-        args: [norm],
-      });
-      const currentTag = currentLb.rows.length > 0 ? currentLb.rows[0].public_tag : null;
-      const currentOwner = currentLb.rows.length > 0 ? currentLb.rows[0].owner_hash : null;
+      const runNorm = String(found.rows[0].username_norm);
+      const runOwner =
+        found.rows[0].owner_hash !== null && found.rows[0].owner_hash !== undefined
+          ? String(found.rows[0].owner_hash)
+          : null;
+
+      // Resolve the player's current entry (name may differ after a rename)
+      const currentLbRes = runOwner
+        ? await db.execute({
+            sql: "SELECT username_norm, username, public_tag, owner_hash FROM leaderboard WHERE owner_hash = ? LIMIT 1",
+            args: [runOwner],
+          })
+        : await db.execute({
+            sql: "SELECT username_norm, username, public_tag, owner_hash FROM leaderboard WHERE username_norm = ? LIMIT 1",
+            args: [runNorm],
+          });
+      const lb = currentLbRes.rows.length > 0 ? currentLbRes.rows[0] : null;
+      const targetNorm = lb ? String(lb.username_norm) : runNorm;
+      const currentTag = lb ? lb.public_tag : null;
+      const currentOwner = lb && lb.owner_hash !== null ? String(lb.owner_hash) : runOwner;
 
       await db.execute({
         sql: "DELETE FROM runs WHERE id = ?",
@@ -67,10 +104,10 @@ export default async function handler(req: Request): Promise<Response> {
         ? await db.execute({
             sql: `SELECT id, username, score, level, created_at
                   FROM runs
-                  WHERE username_norm = ? AND owner_hash = ?
+                  WHERE owner_hash = ?
                   ORDER BY score DESC, created_at ASC
                   LIMIT 1`,
-            args: [norm, String(currentOwner)],
+            args: [currentOwner],
           })
         : await db.execute({
             sql: `SELECT id, username, score, level, created_at
@@ -78,24 +115,32 @@ export default async function handler(req: Request): Promise<Response> {
                   WHERE username_norm = ?
                   ORDER BY score DESC, created_at ASC
                   LIMIT 1`,
-            args: [norm],
+            args: [targetNorm],
           });
 
       if (nextBest.rows.length === 0) {
-        await db.execute({
-          sql: "DELETE FROM leaderboard WHERE username_norm = ?",
-          args: [norm],
-        });
+        if (currentOwner) {
+          await db.execute({
+            sql: "DELETE FROM leaderboard WHERE owner_hash = ? OR username_norm = ?",
+            args: [currentOwner, targetNorm],
+          });
+        } else {
+          await db.execute({
+            sql: "DELETE FROM leaderboard WHERE username_norm = ?",
+            args: [targetNorm],
+          });
+        }
         return jsonResponse({
           ok: true,
           mode: "run",
-          usernameNorm: norm,
+          usernameNorm: targetNorm,
           deletedRuns: 1,
           revertedToScore: null,
         });
       }
 
       const row = nextBest.rows[0];
+      const targetUsername = lb ? String(lb.username) : String(row.username);
       await db.execute({
         sql: `INSERT INTO leaderboard (username_norm, username, public_tag, owner_hash, score, level, run_id, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -108,10 +153,10 @@ export default async function handler(req: Request): Promise<Response> {
                 run_id = excluded.run_id,
                 updated_at = excluded.updated_at`,
         args: [
-          norm,
-          String(row.username),
+          targetNorm,
+          targetUsername,
           currentTag === null || currentTag === undefined ? null : String(currentTag),
-          currentOwner === null || currentOwner === undefined ? null : String(currentOwner),
+          currentOwner,
           Number(row.score),
           Number(row.level),
           String(row.id),
@@ -122,7 +167,7 @@ export default async function handler(req: Request): Promise<Response> {
       return jsonResponse({
         ok: true,
         mode: "run",
-        usernameNorm: norm,
+        usernameNorm: targetNorm,
         deletedRuns: 1,
         revertedToScore: Number(row.score),
       });
@@ -133,7 +178,7 @@ export default async function handler(req: Request): Promise<Response> {
               r.total_ticks, r.elapsed_ms, r.ghosts_eaten, r.fruits_eaten, r.ip_hash, r.created_at
        FROM leaderboard l
        JOIN runs r ON r.id = l.run_id
-       ORDER BY l.score DESC, l.updated_at ASC
+       ORDER BY l.score DESC, l.updated_at ASC, l.username_norm ASC
        LIMIT 30`
     );
 

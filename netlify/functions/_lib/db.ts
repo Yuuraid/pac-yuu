@@ -44,6 +44,12 @@ async function initSchema(client: Client): Promise<void> {
         updated_at INTEGER NOT NULL
       )`,
       `CREATE INDEX IF NOT EXISTS idx_leaderboard_rank ON leaderboard(score DESC, updated_at ASC)`,
+      `CREATE TABLE IF NOT EXISTS rate_limits (
+        key TEXT NOT NULL,
+        window_start INTEGER NOT NULL,
+        count INTEGER NOT NULL,
+        PRIMARY KEY (key, window_start)
+      )`,
     ],
     "write"
   );

@@ -32,14 +32,18 @@ function submitRequest(
   token: string,
   username: string,
   inputs: InputEvent[],
-  playerKey?: string
+  playerKey?: string,
+  extra?: { confirmRename?: boolean; ip?: string }
 ): Request {
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (playerKey) headers.cookie = cookieFor(playerKey);
+  if (extra?.ip) headers["x-forwarded-for"] = extra.ip;
+  const body: Record<string, unknown> = { token, username, inputs };
+  if (extra?.confirmRename) body.confirmRename = true;
   return new Request("http://localhost/api/submit", {
     method: "POST",
     headers,
-    body: JSON.stringify({ token, username, inputs }),
+    body: JSON.stringify(body),
   });
 }
 
@@ -150,10 +154,19 @@ describe("Leaderboard & Anti-Cheat API", () => {
     expect(okData2.bestScore).toBe(Math.max(lowSim.score, highSim.score));
     expect(okData2.publicTag).toBe(okData1.publicTag);
 
-    // 6. Same owner cannot hold a second leaderboard entry under a different name
+    // 6. Same owner submitting a different name gets a rename confirmation prompt (entry unchanged)
     const tokenOwn = makeBackdatedToken("sess-valid-3", seed, lowSim.totalTicks);
     const secondNameRes = await submitHandler(submitRequest(tokenOwn, "OtherName", inputsLow, ownerA));
     expect(secondNameRes.status).toBe(409);
+    const secondNameBody = (await secondNameRes.json()) as {
+      code: string;
+      error: string;
+      currentName: string;
+      currentScore: number;
+    };
+    expect(secondNameBody.code).toBe("NAME_CHANGE_REQUIRED");
+    expect(secondNameBody.error).toContain("OtherName");
+    expect(secondNameBody.currentScore).toBe(Math.max(lowSim.score, highSim.score));
 
     // 7. Submitting without a cookie issues a new player cookie
     const tokenNew = makeBackdatedToken("sess-valid-4", seed, lowSim.totalTicks);
@@ -315,5 +328,188 @@ describe("Leaderboard & Anti-Cheat API", () => {
       })
     );
     expect(delJp.status).toBe(200);
+
+    // Clean up remaining board entries for later tests
+    for (const nm of ["夜桜ユウラ"]) {
+      await adminRunsHandler(
+        new Request(`http://localhost/api/admin-runs?username=${encodeURIComponent(nm)}`, {
+          method: "DELETE",
+          headers: { "x-admin-key": "test-secret-admin-key" },
+        })
+      );
+    }
+  });
+
+  it("supports confirmed name changes, keeps best score, and keeps admin deletes owner-consistent", async () => {
+    const seed = 4242;
+    const ip = "10.0.0.3";
+    const ownerR = createPlayerKey();
+    const ownerX = createPlayerKey();
+    const inputsLow: InputEvent[] = [];
+    const inputsHigh: InputEvent[] = [[50, "R"], [90, "U"], [135, "L"], [185, "U"]];
+    const lowSim = replayInputs(seed, inputsLow);
+    const highSim = replayInputs(seed, inputsHigh);
+    expect(lowSim.valid).toBe(true);
+    expect(highSim.valid).toBe(true);
+    expect(highSim.score).toBeGreaterThan(lowSim.score);
+
+    const tok1 = makeBackdatedToken("sess-rn-1", seed, lowSim.totalTicks);
+    const res1 = await submitHandler(submitRequest(tok1, "OldName", inputsLow, ownerR, { ip }));
+    expect(res1.status).toBe(200);
+    const d1 = (await res1.json()) as { publicTag: string };
+    expect(d1.publicTag).toMatch(/^[A-Z2-9]{4}$/);
+
+    // Rename without confirm -> 409 NAME_CHANGE_REQUIRED, token stays usable
+    const tok2 = makeBackdatedToken("sess-rn-2", seed, highSim.totalTicks);
+    const noConfirmRes = await submitHandler(submitRequest(tok2, "NewName", inputsHigh, ownerR, { ip }));
+    expect(noConfirmRes.status).toBe(409);
+    const noConfirm = (await noConfirmRes.json()) as {
+      code: string;
+      error: string;
+      currentName: string;
+      currentScore: number;
+    };
+    expect(noConfirm.code).toBe("NAME_CHANGE_REQUIRED");
+    expect(noConfirm.currentName).toBe(`OldName#${d1.publicTag}`);
+    expect(noConfirm.currentScore).toBe(lowSim.score);
+    expect(noConfirm.error).toContain("NewName");
+
+    // Confirming with a higher score renames and upgrades the entry
+    const confirmUpRes = await submitHandler(
+      submitRequest(tok2, "NewName", inputsHigh, ownerR, { ip, confirmRename: true })
+    );
+    expect(confirmUpRes.status).toBe(200);
+    const confirmUp = (await confirmUpRes.json()) as {
+      username: string;
+      publicTag: string;
+      bestScore: number;
+      improved: boolean;
+    };
+    expect(confirmUp.username).toBe("NewName");
+    expect(confirmUp.publicTag).toBe(d1.publicTag);
+    expect(confirmUp.bestScore).toBe(highSim.score);
+    expect(confirmUp.improved).toBe(true);
+
+    // Old name is freed immediately and claimable by another player
+    const tokX = makeBackdatedToken("sess-rn-x", seed, lowSim.totalTicks);
+    const claimOld = await submitHandler(submitRequest(tokX, "OldName", inputsLow, ownerX, { ip }));
+    expect(claimOld.status).toBe(200);
+
+    // Confirming with a lower score renames but keeps the player's best score
+    const tok3 = makeBackdatedToken("sess-rn-3", seed, lowSim.totalTicks);
+    const preConfirmRes = await submitHandler(submitRequest(tok3, "ThirdName", inputsLow, ownerR, { ip }));
+    expect(preConfirmRes.status).toBe(409);
+    const confirmDownRes = await submitHandler(
+      submitRequest(tok3, "ThirdName", inputsLow, ownerR, { ip, confirmRename: true })
+    );
+    expect(confirmDownRes.status).toBe(200);
+    const confirmDown = (await confirmDownRes.json()) as {
+      username: string;
+      bestScore: number;
+      improved: boolean;
+    };
+    expect(confirmDown.username).toBe("ThirdName");
+    expect(confirmDown.bestScore).toBe(highSim.score);
+    expect(confirmDown.improved).toBe(false);
+
+    // Board shows one entry per owner under the new name
+    const lbRes = await leaderboardHandler(
+      new Request("http://localhost/api/leaderboard", { headers: { "x-forwarded-for": ip } })
+    );
+    const lb = (await lbRes.json()) as {
+      entries: Array<{ username: string; publicTag: string; score: number }>;
+    };
+    const mine = lb.entries.filter((e) => e.publicTag === d1.publicTag);
+    expect(mine).toHaveLength(1);
+    expect(mine[0].username).toBe("ThirdName");
+    expect(mine[0].score).toBe(highSim.score);
+    expect(lb.entries.some((e) => e.username === "NewName")).toBe(false);
+
+    // Target name owned by someone else -> plain taken error (no rename prompt)
+    const tok4 = makeBackdatedToken("sess-rn-4", seed, highSim.totalTicks);
+    const takenRes = await submitHandler(submitRequest(tok4, "OldName", inputsHigh, ownerR, { ip }));
+    expect(takenRes.status).toBe(409);
+    const takenBody = (await takenRes.json()) as { error: string; code?: string };
+    expect(takenBody.code).toBeUndefined();
+    expect(takenBody.error).toContain("already registered");
+
+    // Admin delete of the run backing the renamed entry reverts to next-best owner run under the current name
+    const adminRes = await adminRunsHandler(
+      new Request("http://localhost/api/admin-runs", {
+        headers: { "x-admin-key": "test-secret-admin-key" },
+      })
+    );
+    expect(adminRes.status).toBe(200);
+    const adminData = (await adminRes.json()) as {
+      entries: Array<{ runId: string; username: string; publicTag: string; score: number }>;
+    };
+    const thirdRow = adminData.entries.find((e) => e.username === "ThirdName")!;
+    expect(thirdRow).toBeDefined();
+    expect(thirdRow.score).toBe(highSim.score);
+
+    const delBest = await adminRunsHandler(
+      new Request(`http://localhost/api/admin-runs?runId=${thirdRow.runId}`, {
+        method: "DELETE",
+        headers: { "x-admin-key": "test-secret-admin-key" },
+      })
+    );
+    expect(delBest.status).toBe(200);
+    const delBestBody = (await delBest.json()) as { revertedToScore: number | null };
+    expect(delBestBody.revertedToScore).toBe(lowSim.score);
+
+    const lbAfterRevertRes = await leaderboardHandler(
+      new Request("http://localhost/api/leaderboard", { headers: { "x-forwarded-for": ip } })
+    );
+    const lbAfterRevert = (await lbAfterRevertRes.json()) as {
+      entries: Array<{ username: string; publicTag: string; score: number }>;
+    };
+    const reverted = lbAfterRevert.entries.filter((e) => e.publicTag === d1.publicTag);
+    expect(reverted).toHaveLength(1);
+    expect(reverted[0].username).toBe("ThirdName");
+    expect(reverted[0].score).toBe(lowSim.score);
+
+    // Admin user delete removes every run belonging to the owner even across old names
+    const delUser = await adminRunsHandler(
+      new Request(`http://localhost/api/admin-runs?username=${encodeURIComponent("ThirdName")}`, {
+        method: "DELETE",
+        headers: { "x-admin-key": "test-secret-admin-key" },
+      })
+    );
+    expect(delUser.status).toBe(200);
+    const delUserBody = (await delUser.json()) as { deletedRuns: number };
+    expect(delUserBody.deletedRuns).toBe(2);
+
+    const lbEndRes = await leaderboardHandler(
+      new Request("http://localhost/api/leaderboard", { headers: { "x-forwarded-for": ip } })
+    );
+    const lbEnd = (await lbEndRes.json()) as { entries: Array<{ username: string }> };
+    expect(lbEnd.entries.some((e) => e.username === "ThirdName")).toBe(false);
+    expect(lbEnd.entries.some((e) => e.username === "OldName")).toBe(true);
+
+    // Clean up the other player's entry
+    await adminRunsHandler(
+      new Request("http://localhost/api/admin-runs?username=OldName", {
+        method: "DELETE",
+        headers: { "x-admin-key": "test-secret-admin-key" },
+      })
+    );
+  });
+
+  it("rate limits repeated submissions per IP", async () => {
+    const seed = 31337;
+    const ip = "10.0.0.99";
+    const owner = createPlayerKey();
+    const inputs: InputEvent[] = [];
+    const sim = replayInputs(seed, inputs);
+    expect(sim.valid).toBe(true);
+
+    let lastStatus = 0;
+    for (let i = 0; i < 21; i++) {
+      const token = makeBackdatedToken(`sess-rl-${i}`, seed, sim.totalTicks);
+      const res = await submitHandler(submitRequest(token, "RateTester", inputs, owner, { ip }));
+      lastStatus = res.status;
+      if (i < 20) expect(res.status).toBe(200);
+    }
+    expect(lastStatus).toBe(429);
   });
 });

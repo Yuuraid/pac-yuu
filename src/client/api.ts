@@ -64,10 +64,28 @@ export interface ReplayPayload {
   inputs: InputEvent[];
 }
 
+export class ApiError extends Error {
+  status: number;
+  code: string;
+  data: Record<string, unknown>;
+
+  constructor(message: string, status: number, data: Record<string, unknown>) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = typeof data.code === "string" ? data.code : "";
+    this.data = data;
+  }
+}
+
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
-  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string } & T;
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new ApiError(
+      data.error || `Request failed (${res.status})`,
+      res.status,
+      data as Record<string, unknown>
+    );
   }
   return data;
 }
@@ -80,12 +98,18 @@ export async function startServerSession(): Promise<SessionResponse> {
 export async function submitVerifiedRun(
   token: string,
   username: string,
-  inputs: InputEvent[]
+  inputs: InputEvent[],
+  confirmRename = false
 ): Promise<SubmitResponse> {
   const res = await fetch("/api/submit", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ token, username, inputs }),
+    body: JSON.stringify({
+      token,
+      username,
+      inputs,
+      ...(confirmRename ? { confirmRename: true } : {}),
+    }),
   });
   return parseJsonOrThrow<SubmitResponse>(res);
 }

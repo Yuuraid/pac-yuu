@@ -77,7 +77,12 @@ function getSessionSecret(): string {
 }
 
 function getIpSalt(): string {
-  return process.env.IP_HASH_SALT || "pacyuu-dev-ip-salt";
+  const salt = process.env.IP_HASH_SALT;
+  if (salt && salt.length >= 16) return salt;
+  if (isProduction()) {
+    throw new Error("IP_HASH_SALT environment variable must be set (min 16 chars) in production");
+  }
+  return salt || "pacyuu-dev-ip-salt";
 }
 
 export function createSessionPayload(): SessionPayload {
@@ -155,8 +160,7 @@ export function verifyAdminKey(req: Request): boolean {
 
   if (!expected) return false;
 
-  const url = new URL(req.url);
-  const supplied = req.headers.get("x-admin-key") || url.searchParams.get("key") || "";
+  const supplied = req.headers.get("x-admin-key") || "";
   if (!supplied) return false;
 
   const a = Buffer.from(supplied, "utf8");

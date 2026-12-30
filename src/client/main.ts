@@ -4,6 +4,7 @@ import { createInitialState, stepGame } from "../shared/engine";
 import { getMazeForLevel } from "../shared/maze";
 import type { Direction, GameState, InputEvent } from "../shared/types";
 import {
+  ApiError,
   deleteAdminRun,
   deleteAdminUser,
   fetchAdminRuns,
@@ -639,7 +640,25 @@ async function bootstrap(): Promise<void> {
     submitStatus.className = "form-status";
 
     try {
-      const res = await submitVerifiedRun(liveRun.token, username, liveRun.inputs);
+      let res;
+      try {
+        res = await submitVerifiedRun(liveRun.token, username, liveRun.inputs);
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "NAME_CHANGE_REQUIRED") {
+          const accepted = window.confirm(err.message);
+          if (!accepted) {
+            submitStatus.textContent = "NAME CHANGE CANCELLED. EDIT USERNAME OR KEEP YOUR OLD NAME.";
+            submitStatus.className = "form-status err";
+            btnSubmitScore.disabled = false;
+            return;
+          }
+          submitStatus.textContent = "RENAMING ENTRY ON SERVER...";
+          submitStatus.className = "form-status";
+          res = await submitVerifiedRun(liveRun.token, username, liveRun.inputs, true);
+        } else {
+          throw err;
+        }
+      }
       liveRun.submitted = true;
       savePendingRun(null);
       localStorage.setItem(LS_USER_KEY, res.username);
@@ -888,6 +907,22 @@ async function bootstrap(): Promise<void> {
     }
   }
 
+  const directReplayId = new URLSearchParams(window.location.search).get("replay");
+  let directReplayOpened = false;
+
+  async function openDirectReplayIfNeeded(adminKey: string): Promise<void> {
+    if (!directReplayId || directReplayOpened) return;
+    directReplayOpened = true;
+    try {
+      const payload = await fetchReplay(directReplayId, adminKey);
+      adminStatus.classList.add("hidden");
+      startReplayPlayback(payload);
+    } catch (err) {
+      adminStatus.textContent = err instanceof Error ? err.message : "Replay load failed";
+      adminStatus.className = "form-status err";
+    }
+  }
+
   async function loadAdminDashboard(): Promise<void> {
     const key = inputAdminKey.value.trim();
     if (!key) return;
@@ -899,6 +934,7 @@ async function bootstrap(): Promise<void> {
       adminStatus.textContent = `LOADED ${entries.length} VERIFIED RUNS`;
       adminStatus.className = "form-status ok";
       renderAdminRuns(entries, key);
+      void openDirectReplayIfNeeded(key);
     } catch (err) {
       adminStatus.textContent = err instanceof Error ? err.message : "Auth failed";
       adminStatus.className = "form-status err";
@@ -939,10 +975,9 @@ async function bootstrap(): Promise<void> {
     modeBadge.classList.remove("hidden");
     adminPanel.classList.remove("hidden");
     const savedKey = sessionStorage.getItem(SS_ADMIN_KEY) || "";
-    const params = new URLSearchParams(window.location.search);
-    const urlKey = params.get("key") || savedKey;
-    if (urlKey) {
-      inputAdminKey.value = urlKey;
+    if (savedKey) {
+      inputAdminKey.value = savedKey;
+      void loadAdminDashboard();
     }
 
     btnAdminLogin.addEventListener("click", () => {
@@ -951,19 +986,6 @@ async function bootstrap(): Promise<void> {
     btnAdminRefresh.addEventListener("click", () => {
       void loadAdminDashboard();
     });
-
-    const directReplayId = params.get("replay");
-    if (urlKey) {
-      void loadAdminDashboard();
-      if (directReplayId) {
-        fetchReplay(directReplayId, urlKey)
-          .then((payload) => startReplayPlayback(payload))
-          .catch((err) => {
-            adminStatus.textContent = err instanceof Error ? err.message : "Replay load failed";
-            adminStatus.className = "form-status err";
-          });
-      }
-    }
   }
 
   applyLbVisibility();
