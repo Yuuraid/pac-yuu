@@ -21,7 +21,6 @@ import { AudioManager } from "./audio";
 import { GameRenderer } from "./renderer";
 
 const TICK_MS = 1000 / LOGIC_TPS;
-const LS_BEST_KEY = "pacyuu_local_best";
 const LS_USER_KEY = "pacyuu_last_username";
 const LS_LB_OPEN = "pacyuu_lb_open";
 const LS_PENDING_RUN = "pacyuu_pending_run";
@@ -208,15 +207,16 @@ async function bootstrap(): Promise<void> {
   let state: GameState = createInitialState(1337);
   let liveRun: LiveRunContext | null = null;
   let replayCtx: ReplayContext | null = null;
-  let localBest = Number(localStorage.getItem(LS_BEST_KEY) || "0") || 0;
   let myEntry: LeaderboardEntry | null = null;
   let lastCardData: CardData | null = null;
   let lastRenderedLives = -1;
   let lastAppliedTheme = "";
   let gameOverOpenedAt = 0;
+  let cardOpen = false;
+  let cardReturnMode: "idle" | "gameover" | "playing" = "idle";
 
   inputUsername.value = localStorage.getItem(LS_USER_KEY) || "";
-  hudBest.textContent = String(localBest);
+  hudBest.textContent = "0";
 
   function loadPendingRun(): PendingRunSnapshot | null {
     try {
@@ -279,11 +279,8 @@ async function bootstrap(): Promise<void> {
       lastAppliedTheme = maze.theme;
       appShell.dataset.theme = maze.theme;
     }
-    if (mode === "playing" && state.score > localBest) {
-      localBest = state.score;
-      localStorage.setItem(LS_BEST_KEY, String(localBest));
-    }
-    hudBest.textContent = String(localBest);
+    const liveScore = mode === "playing" ? state.score : 0;
+    hudBest.textContent = String(Math.max(myEntry?.score ?? 0, liveScore));
 
     if (state.lives !== lastRenderedLives) {
       lastRenderedLives = state.lives;
@@ -311,15 +308,18 @@ async function bootstrap(): Promise<void> {
     localStorage.setItem(LS_LB_OPEN, String(lbVisible));
   }
 
-  function renderLeaderboard(entries: LeaderboardEntry[]): void {
+  function renderLeaderboard(entries: LeaderboardEntry[], me: LeaderboardEntry | null): void {
     if (entries.length === 0) {
       lbBody.innerHTML = '<div class="lb-empty">NO VERIFIED SCORES YET</div>';
       return;
     }
     lbBody.innerHTML = "";
     for (const entry of entries) {
+      const isMine =
+        me !== null && entry.username === me.username && entry.publicTag === me.publicTag;
       const row = document.createElement("div");
       row.className = entry.rank <= 5 ? "lb-row top5" : "lb-row";
+      if (isMine) row.classList.add("mine");
 
       const rankEl = document.createElement("span");
       rankEl.className = "lb-rank";
@@ -336,6 +336,12 @@ async function bootstrap(): Promise<void> {
         tagEl.textContent = `#${entry.publicTag}`;
         userEl.appendChild(tagEl);
       }
+      if (isMine) {
+        const youEl = document.createElement("span");
+        youEl.className = "lb-you";
+        youEl.textContent = "YOU";
+        userEl.appendChild(youEl);
+      }
 
       const scoreCol = document.createElement("div");
       scoreCol.className = "lb-score-col";
@@ -349,6 +355,25 @@ async function bootstrap(): Promise<void> {
       lvlEl.textContent = `LV ${entry.level}`;
 
       scoreCol.append(scoreEl, lvlEl);
+
+      if (isMine && entry.rank <= 5) {
+        const cardBtn = document.createElement("button");
+        cardBtn.type = "button";
+        cardBtn.className = "px-btn px-btn-sm lb-card-btn";
+        cardBtn.textContent = cardOpen ? "CLOSE" : "CARD";
+        cardBtn.title = "Toggle your score card";
+        cardBtn.addEventListener("click", () => {
+          audio.unlock();
+          audio.play("ui-click");
+          if (cardOpen) {
+            closeScoreCard();
+          } else {
+            showScoreCard(toCardData(entry));
+          }
+        });
+        scoreCol.appendChild(cardBtn);
+      }
+
       row.append(rankEl, userEl, scoreCol);
       lbBody.appendChild(row);
     }
@@ -357,9 +382,10 @@ async function bootstrap(): Promise<void> {
   async function refreshLeaderboard(): Promise<void> {
     try {
       const data = await fetchLeaderboard();
-      renderLeaderboard(data.entries);
       myEntry = data.me;
+      renderLeaderboard(data.entries, data.me);
       btnMyCard.classList.toggle("hidden", !myEntry);
+      updateHud();
     } catch {
       lbBody.innerHTML = '<div class="lb-empty">LEADERBOARD OFFLINE</div>';
     }
@@ -389,9 +415,20 @@ async function bootstrap(): Promise<void> {
     };
   }
 
+  function syncCardButtons(): void {
+    for (const btn of lbBody.querySelectorAll<HTMLButtonElement>(".lb-card-btn")) {
+      btn.textContent = cardOpen ? "CLOSE" : "CARD";
+    }
+  }
+
   function showScoreCard(data: CardData): void {
-    mode = "gameover";
-    audio.setBgmPlaying(false);
+    cardReturnMode = mode === "playing" ? "playing" : mode === "idle" ? "idle" : "gameover";
+    cardOpen = true;
+    // Mid-run the game keeps running behind the card (no pause)
+    if (cardReturnMode !== "playing") {
+      mode = "gameover";
+      audio.setBgmPlaying(false);
+    }
     gameOverOpenedAt = performance.now();
     lastCardData = data;
     cardName.textContent = data.publicTag ? `${data.username}#${data.publicTag}` : data.username;
@@ -402,11 +439,34 @@ async function bootstrap(): Promise<void> {
     cardStatus.className = "form-status hidden";
     cardStatus.textContent = "";
     btnSaveCard.disabled = false;
+    btnCardPlayAgain.textContent = "PLAY AGAIN";
     overlayStart.classList.add("hidden");
     overlayGameOver.classList.remove("hidden");
     gameoverCard.classList.add("hidden");
     scorecardView.classList.remove("hidden");
+    syncCardButtons();
   }
+
+  function closeScoreCard(): void {
+    if (!cardOpen) return;
+    cardOpen = false;
+    scorecardView.classList.add("hidden");
+    gameoverCard.classList.remove("hidden");
+    if (cardReturnMode === "playing") {
+      overlayGameOver.classList.add("hidden");
+    } else if (cardReturnMode === "idle") {
+      overlayGameOver.classList.add("hidden");
+      overlayStart.classList.remove("hidden");
+      mode = "idle";
+    }
+    syncCardButtons();
+  }
+
+  overlayGameOver.addEventListener("click", (e) => {
+    if (cardOpen && e.target === overlayGameOver) {
+      closeScoreCard();
+    }
+  });
 
   function drawFittedText(
     ctx: CanvasRenderingContext2D,
@@ -572,6 +632,8 @@ async function bootstrap(): Promise<void> {
       };
       replayCtx = null;
       mode = "playing";
+      cardOpen = false;
+      syncCardButtons();
       overlayStart.classList.add("hidden");
       overlayGameOver.classList.add("hidden");
       replayBar.classList.add("hidden");
@@ -591,6 +653,7 @@ async function bootstrap(): Promise<void> {
   }
 
   function showGameOver(overrideSummary?: { score: number; level: number; ghosts: number }): void {
+    cardOpen = false;
     mode = "gameover";
     audio.setBgmPlaying(false);
     gameOverOpenedAt = performance.now();
@@ -619,6 +682,8 @@ async function bootstrap(): Promise<void> {
     overlayGameOver.classList.remove("hidden");
     gameoverCard.classList.remove("hidden");
     scorecardView.classList.add("hidden");
+    syncCardButtons();
+    updateHud();
     // Delay focus slightly so held movement keys (WASD) don't type into username at death
     window.setTimeout(() => {
       if (mode === "gameover") {
@@ -694,6 +759,8 @@ async function bootstrap(): Promise<void> {
   });
 
   btnCardPlayAgain.addEventListener("click", () => {
+    audio.unlock();
+    audio.play("ui-click");
     void startNewRun();
   });
 

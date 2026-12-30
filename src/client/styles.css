@@ -499,6 +499,30 @@ body {
   color: var(--lamplight);
 }
 
+.lb-row.mine {
+  border-color: var(--gem-blue);
+  background: linear-gradient(90deg, rgba(143, 224, 255, 0.2), var(--ink));
+}
+
+.lb-row.mine .lb-rank {
+  color: var(--gem-blue);
+}
+
+.lb-you {
+  margin-left: 4px;
+  padding: 1px 4px;
+  font-size: 7px;
+  color: var(--gem-blue);
+  background: var(--gem-dark);
+  border: 1px solid var(--gem-blue);
+}
+
+.lb-card-btn {
+  margin-top: 4px;
+  color: var(--gem-blue);
+  border-color: var(--gem-blue);
+}
+
 .lb-user {
   color: var(--paper);
   overflow: hidden;
@@ -609,7 +633,24 @@ body {
   text-decoration: underline;
 }
 
+.info-box a.social-link {
+  color: var(--paper);
+  text-decoration: none;
+}
+
+.claim-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .social-links {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.social-row {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
