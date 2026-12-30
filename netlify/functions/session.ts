@@ -1,5 +1,12 @@
 import type { Config } from "@netlify/functions";
-import { createSessionPayload, jsonResponse, signSessionToken } from "./_lib/security";
+import {
+  buildPlayerCookie,
+  createPlayerKey,
+  createSessionPayload,
+  getPlayerCookieKey,
+  jsonResponse,
+  signSessionToken,
+} from "./_lib/security";
 
 export default async function handler(req: Request): Promise<Response> {
   if (req.method !== "POST") {
@@ -9,12 +16,20 @@ export default async function handler(req: Request): Promise<Response> {
   try {
     const payload = createSessionPayload();
     const token = signSessionToken(payload);
-    return jsonResponse({
-      sessionId: payload.sessionId,
-      seed: payload.seed,
-      startedAt: payload.startedAt,
-      token,
-    });
+    const headers: Record<string, string> = {};
+    if (!getPlayerCookieKey(req)) {
+      headers["set-cookie"] = buildPlayerCookie(createPlayerKey());
+    }
+    return jsonResponse(
+      {
+        sessionId: payload.sessionId,
+        seed: payload.seed,
+        startedAt: payload.startedAt,
+        token,
+      },
+      200,
+      headers
+    );
   } catch (err) {
     console.error("[api/session]", err);
     return jsonResponse({ error: "Failed to initialize game session" }, 500);

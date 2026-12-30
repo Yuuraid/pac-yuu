@@ -6,11 +6,61 @@ export interface SessionPayload {
   startedAt: number;
 }
 
+const PLAYER_COOKIE_NAME = "pacyuu_player";
+const PLAYER_KEY_RE = /^[A-Za-z0-9_-]{32}$/;
+const TAG_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
 // Allows Latin alphanumeric, _, -, ., plus Japanese Hiragana, Katakana (full/half), Kanji, and 々/ー/・
 const USERNAME_RE = /^[a-zA-Z0-9_.\-\u3005\u3040-\u309F\u30A0-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uFF65-\uFF9F]{1,20}$/;
 
 export function normalizeUsernameKey(raw: string): string {
   return raw.trim().normalize("NFKC").toLowerCase();
+}
+
+export function createPlayerKey(): string {
+  return randomBytes(24).toString("base64url");
+}
+
+export function isValidPlayerKey(raw: string | null): raw is string {
+  return typeof raw === "string" && PLAYER_KEY_RE.test(raw);
+}
+
+export function hashPlayerKey(key: string): string {
+  return createHash("sha256").update(key).digest("hex");
+}
+
+export function publicTagFromOwnerHash(ownerHash: string): string {
+  const bytes = Buffer.from(ownerHash, "hex");
+  let tag = "";
+  for (let i = 0; i < 4; i++) {
+    tag += TAG_ALPHABET[bytes[i] % TAG_ALPHABET.length];
+  }
+  return tag;
+}
+
+export function getPlayerCookieKey(req: Request): string | null {
+  const header = req.headers.get("cookie");
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== PLAYER_COOKIE_NAME) continue;
+    const value = decodeURIComponent(part.slice(eq + 1).trim());
+    return isValidPlayerKey(value) ? value : null;
+  }
+  return null;
+}
+
+export function buildPlayerCookie(key: string): string {
+  const attrs = [
+    `${PLAYER_COOKIE_NAME}=${encodeURIComponent(key)}`,
+    "Path=/",
+    "HttpOnly",
+    "SameSite=Lax",
+    "Max-Age=31536000",
+  ];
+  if (isProduction()) attrs.push("Secure");
+  return attrs.join("; ");
 }
 
 function isProduction(): boolean {
@@ -131,12 +181,22 @@ export function validateUsername(
   return { ok: true, username: trimmed, norm: normalizeUsernameKey(trimmed) };
 }
 
-export function jsonResponse(data: unknown, status = 200): Response {
-  return new Response(JSON.stringify(data), {
+export function jsonResponse(
+  data: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): Response {
+  const res = new Response(JSON.stringify(data), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
     },
   });
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.headers.set(k, v);
+    }
+  }
+  return res;
 }

@@ -11,8 +11,10 @@ export interface SubmitResponse {
   ok: true;
   runId: string;
   username: string;
+  publicTag: string;
   verifiedScore: number;
   bestScore: number;
+  bestLevel: number;
   improved: boolean;
   level: number;
   rank: number;
@@ -21,15 +23,22 @@ export interface SubmitResponse {
 export interface LeaderboardEntry {
   rank: number;
   username: string;
+  publicTag: string;
   score: number;
   level: number;
   updatedAt: number;
+}
+
+export interface LeaderboardResponse {
+  entries: LeaderboardEntry[];
+  me: LeaderboardEntry | null;
 }
 
 export interface AdminRunEntry {
   rank: number;
   runId: string;
   username: string;
+  publicTag: string;
   score: number;
   level: number;
   totalTicks: number;
@@ -81,10 +90,9 @@ export async function submitVerifiedRun(
   return parseJsonOrThrow<SubmitResponse>(res);
 }
 
-export async function fetchLeaderboard(): Promise<LeaderboardEntry[]> {
+export async function fetchLeaderboard(): Promise<LeaderboardResponse> {
   const res = await fetch("/api/leaderboard");
-  const data = await parseJsonOrThrow<{ entries: LeaderboardEntry[] }>(res);
-  return data.entries;
+  return parseJsonOrThrow<LeaderboardResponse>(res);
 }
 
 export async function fetchAdminRuns(adminKey: string): Promise<AdminRunEntry[]> {

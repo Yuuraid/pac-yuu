@@ -64,6 +64,15 @@ interface ReplayContext {
   speed: number;
 }
 
+interface CardData {
+  username: string;
+  publicTag: string;
+  score: number;
+  level: number;
+  rank: number;
+  date: string;
+}
+
 function el<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
   if (!found) throw new Error(`Missing DOM element #${id}`);
@@ -81,8 +90,11 @@ async function bootstrap(): Promise<void> {
 
   const overlayStart = el<HTMLDivElement>("overlay-start");
   const overlayGameOver = el<HTMLDivElement>("overlay-gameover");
+  const gameoverCard = el<HTMLDivElement>("gameover-card");
+  const scorecardView = el<HTMLDivElement>("scorecard-view");
   const startError = el<HTMLParagraphElement>("start-error");
   const btnStart = el<HTMLButtonElement>("btn-start");
+  const btnMyCard = el<HTMLButtonElement>("btn-my-card");
   const pendingRunBox = el<HTMLDivElement>("pending-run-box");
   const pendingRunText = el<HTMLParagraphElement>("pending-run-text");
   const btnRecoverSubmit = el<HTMLButtonElement>("btn-recover-submit");
@@ -95,6 +107,15 @@ async function bootstrap(): Promise<void> {
   const btnSubmitScore = el<HTMLButtonElement>("btn-submit-score");
   const btnRetry = el<HTMLButtonElement>("btn-retry");
   const submitStatus = el<HTMLParagraphElement>("submit-status");
+
+  const cardName = el<HTMLDivElement>("card-name");
+  const cardScore = el<HTMLSpanElement>("card-score");
+  const cardRank = el<HTMLSpanElement>("card-rank");
+  const cardLevel = el<HTMLSpanElement>("card-level");
+  const cardDate = el<HTMLParagraphElement>("card-date");
+  const btnSaveCard = el<HTMLButtonElement>("btn-save-card");
+  const btnCardPlayAgain = el<HTMLButtonElement>("btn-card-play-again");
+  const cardStatus = el<HTMLParagraphElement>("card-status");
 
   const lbPanel = el<HTMLElement>("leaderboard-panel");
   const lbBody = el<HTMLDivElement>("leaderboard-body");
@@ -187,6 +208,8 @@ async function bootstrap(): Promise<void> {
   let liveRun: LiveRunContext | null = null;
   let replayCtx: ReplayContext | null = null;
   let localBest = Number(localStorage.getItem(LS_BEST_KEY) || "0") || 0;
+  let myEntry: LeaderboardEntry | null = null;
+  let lastCardData: CardData | null = null;
   let lastRenderedLives = -1;
   let lastAppliedTheme = "";
   let gameOverOpenedAt = 0;
@@ -250,7 +273,7 @@ async function bootstrap(): Promise<void> {
   function updateHud(): void {
     const maze = getMazeForLevel(state.level);
     hudScore.textContent = String(state.score);
-    hudLevel.textContent = `${state.level} · ${maze.theme === "steampunk" ? "YOZAKURA KOUBOOU" : "YOZAKURA RYOKAN"}`;
+    hudLevel.textContent = `${state.level} · ${maze.theme === "steampunk" ? "KOUBOU" : "RYOKAN"}`;
     if (maze.theme !== lastAppliedTheme) {
       lastAppliedTheme = maze.theme;
       appShell.dataset.theme = maze.theme;
@@ -303,8 +326,15 @@ async function bootstrap(): Promise<void> {
 
       const userEl = document.createElement("span");
       userEl.className = "lb-user";
+      const displayName = entry.publicTag ? `${entry.username}#${entry.publicTag}` : entry.username;
+      userEl.title = displayName;
       userEl.textContent = entry.username;
-      userEl.title = entry.username;
+      if (entry.publicTag) {
+        const tagEl = document.createElement("span");
+        tagEl.className = "lb-tag";
+        tagEl.textContent = `#${entry.publicTag}`;
+        userEl.appendChild(tagEl);
+      }
 
       const scoreCol = document.createElement("div");
       scoreCol.className = "lb-score-col";
@@ -325,11 +355,173 @@ async function bootstrap(): Promise<void> {
 
   async function refreshLeaderboard(): Promise<void> {
     try {
-      const entries = await fetchLeaderboard();
-      renderLeaderboard(entries);
+      const data = await fetchLeaderboard();
+      renderLeaderboard(data.entries);
+      myEntry = data.me;
+      btnMyCard.classList.toggle("hidden", !myEntry);
     } catch {
       lbBody.innerHTML = '<div class="lb-empty">LEADERBOARD OFFLINE</div>';
     }
+  }
+
+  function formatCardDate(ts?: number): string {
+    const d = ts ? new Date(ts) : new Date();
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function toCardData(entry: {
+    username: string;
+    publicTag: string;
+    score: number;
+    level: number;
+    rank: number;
+    updatedAt?: number;
+  }): CardData {
+    return {
+      username: entry.username,
+      publicTag: entry.publicTag,
+      score: entry.score,
+      level: entry.level,
+      rank: entry.rank,
+      date: formatCardDate(entry.updatedAt),
+    };
+  }
+
+  function showScoreCard(data: CardData): void {
+    mode = "gameover";
+    audio.setBgmPlaying(false);
+    gameOverOpenedAt = performance.now();
+    lastCardData = data;
+    cardName.textContent = data.publicTag ? `${data.username}#${data.publicTag}` : data.username;
+    cardScore.textContent = data.score.toLocaleString();
+    cardRank.textContent = `#${data.rank}`;
+    cardLevel.textContent = String(data.level);
+    cardDate.textContent = `VERIFIED ${data.date}`;
+    cardStatus.className = "form-status hidden";
+    cardStatus.textContent = "";
+    btnSaveCard.disabled = false;
+    overlayStart.classList.add("hidden");
+    overlayGameOver.classList.remove("hidden");
+    gameoverCard.classList.add("hidden");
+    scorecardView.classList.remove("hidden");
+  }
+
+  function drawFittedText(
+    ctx: CanvasRenderingContext2D,
+    text: string,
+    cx: number,
+    y: number,
+    maxWidth: number,
+    startSize: number,
+    family: string,
+    color: string
+  ): void {
+    let size = startSize;
+    ctx.fillStyle = color;
+    ctx.font = `${size}px ${family}`;
+    while (ctx.measureText(text).width > maxWidth && size > 12) {
+      size -= 2;
+      ctx.font = `${size}px ${family}`;
+    }
+    ctx.fillText(text, cx, y);
+  }
+
+  async function saveCardImage(data: CardData): Promise<void> {
+    if (document.fonts?.ready) {
+      await document.fonts.ready.catch(() => undefined);
+    }
+    const w = 720;
+    const h = 1000;
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas not supported");
+    const px = '"Press Start 2P", "DotGothic16", monospace';
+    const center = w / 2;
+    const displayName = data.publicTag ? `${data.username}#${data.publicTag}` : data.username;
+
+    ctx.fillStyle = "#1a1328";
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = "#211838";
+    for (let y = 0; y < h; y += 40) ctx.fillRect(0, y, w, 20);
+
+    ctx.fillStyle = "#2b1910";
+    ctx.fillRect(40, 40, w - 80, h - 80);
+    ctx.strokeStyle = "#fe682b";
+    ctx.lineWidth = 10;
+    ctx.strokeRect(40, 40, w - 80, h - 80);
+    ctx.strokeStyle = "#6b4328";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(60, 60, w - 120, h - 120);
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    ctx.fillStyle = "#fe682b";
+    ctx.font = `48px ${px}`;
+    ctx.fillText("PACYUU", center, 140);
+
+    ctx.fillStyle = "#f299bc";
+    ctx.font = `18px ${px}`;
+    ctx.fillText("HIGH SCORE CARD", center, 205);
+
+    ctx.strokeStyle = "#6b4328";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(100, 240);
+    ctx.lineTo(w - 100, 240);
+    ctx.stroke();
+
+    drawFittedText(ctx, displayName, center, 320, w - 160, 34, px, "#ffd98a");
+
+    ctx.fillStyle = "#e5d396";
+    ctx.font = `16px ${px}`;
+    ctx.fillText("SCORE", center, 410);
+
+    drawFittedText(ctx, data.score.toLocaleString(), center, 500, w - 160, 72, px, "#ffd98a");
+
+    ctx.fillStyle = "#f2e8cf";
+    ctx.font = `22px ${px}`;
+    ctx.fillText(`RANK #${data.rank}  //  LV ${data.level}`, center, 600);
+
+    ctx.fillStyle = "#7466a3";
+    ctx.font = `14px ${px}`;
+    ctx.fillText(`VERIFIED ${data.date}`, center, 660);
+
+    ctx.fillStyle = "#1a1328";
+    ctx.fillRect(90, 710, w - 180, 190);
+    ctx.strokeStyle = "#fe682b";
+    ctx.lineWidth = 3;
+    ctx.strokeRect(90, 710, w - 180, 190);
+
+    ctx.fillStyle = "#f299bc";
+    ctx.font = `16px ${px}`;
+    ctx.fillText("PAC-YUU GIVEAWAY", center, 750);
+
+    ctx.fillStyle = "#f2e8cf";
+    ctx.font = `12px ${px}`;
+    ctx.fillText("TOP SCORE AT 1 JAN 2027 18:00 WIB WINS", center, 800);
+    ctx.fillText("CLAIM VIA DM: X @YuuraidFanClub", center, 840);
+    ctx.fillText("OR DISCORD @nanafi WITH THIS CARD", center, 872);
+
+    ctx.fillStyle = "#7466a3";
+    ctx.font = `11px ${px}`;
+    ctx.fillText("yuuraid.github.io/socials", center, 940);
+
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("Failed to encode card image");
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const safeName =
+      displayName.replace(/[^a-zA-Z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "card";
+    a.href = url;
+    a.download = `pacyuu-${safeName}.png`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   btnToggleBgm.addEventListener("click", () => {
@@ -424,6 +616,8 @@ async function bootstrap(): Promise<void> {
     btnSubmitScore.disabled = false;
     overlayStart.classList.add("hidden");
     overlayGameOver.classList.remove("hidden");
+    gameoverCard.classList.remove("hidden");
+    scorecardView.classList.add("hidden");
     // Delay focus slightly so held movement keys (WASD) don't type into username at death
     window.setTimeout(() => {
       if (mode === "gameover") {
@@ -450,12 +644,18 @@ async function bootstrap(): Promise<void> {
       savePendingRun(null);
       localStorage.setItem(LS_USER_KEY, res.username);
 
-      const note = res.improved
-        ? `VERIFIED! #${res.rank} ON BOARD (${res.verifiedScore.toLocaleString()})`
-        : `VERIFIED (${res.verifiedScore.toLocaleString()}) // BEST STAYS ${res.bestScore.toLocaleString()} (#${res.rank})`;
-      submitStatus.textContent = note;
-      submitStatus.className = "form-status ok";
       await refreshLeaderboard();
+      const cardData: CardData = myEntry
+        ? toCardData(myEntry)
+        : {
+            username: res.username,
+            publicTag: res.publicTag,
+            score: res.bestScore,
+            level: res.bestLevel,
+            rank: res.rank,
+            date: formatCardDate(),
+          };
+      showScoreCard(cardData);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Submission failed";
       if (msg.toLowerCase().includes("already been submitted")) {
@@ -465,6 +665,38 @@ async function bootstrap(): Promise<void> {
       submitStatus.className = "form-status err";
       btnSubmitScore.disabled = false;
     }
+  });
+
+  btnMyCard.addEventListener("click", () => {
+    if (!myEntry) return;
+    audio.unlock();
+    audio.play("ui-click");
+    showScoreCard(toCardData(myEntry));
+  });
+
+  btnCardPlayAgain.addEventListener("click", () => {
+    void startNewRun();
+  });
+
+  btnSaveCard.addEventListener("click", () => {
+    if (!lastCardData) return;
+    audio.unlock();
+    audio.play("ui-click");
+    btnSaveCard.disabled = true;
+    cardStatus.textContent = "RENDERING CARD...";
+    cardStatus.className = "form-status";
+    void saveCardImage(lastCardData)
+      .then(() => {
+        cardStatus.textContent = "CARD SAVED";
+        cardStatus.className = "form-status ok";
+      })
+      .catch((err) => {
+        cardStatus.textContent = err instanceof Error ? err.message.toUpperCase() : "SAVE FAILED";
+        cardStatus.className = "form-status err";
+      })
+      .finally(() => {
+        btnSaveCard.disabled = false;
+      });
   });
 
   btnRecoverSubmit.addEventListener("click", () => {
@@ -573,7 +805,8 @@ async function bootstrap(): Promise<void> {
       top.className = "admin-row-top";
 
       const title = document.createElement("span");
-      title.textContent = `#${row.rank} ${row.username} - ${row.score.toLocaleString()}`;
+      const adminName = row.publicTag ? `${row.username}#${row.publicTag}` : row.username;
+      title.textContent = `#${row.rank} ${adminName} - ${row.score.toLocaleString()}`;
 
       const actions = document.createElement("div");
       actions.className = "admin-row-actions";

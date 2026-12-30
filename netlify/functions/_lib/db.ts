@@ -20,6 +20,7 @@ async function initSchema(client: Client): Promise<void> {
         session_id TEXT NOT NULL UNIQUE,
         username TEXT NOT NULL,
         username_norm TEXT NOT NULL,
+        owner_hash TEXT,
         score INTEGER NOT NULL,
         level INTEGER NOT NULL,
         total_ticks INTEGER NOT NULL,
@@ -35,6 +36,8 @@ async function initSchema(client: Client): Promise<void> {
       `CREATE TABLE IF NOT EXISTS leaderboard (
         username_norm TEXT PRIMARY KEY,
         username TEXT NOT NULL,
+        public_tag TEXT,
+        owner_hash TEXT,
         score INTEGER NOT NULL,
         level INTEGER NOT NULL,
         run_id TEXT NOT NULL,
@@ -43,6 +46,23 @@ async function initSchema(client: Client): Promise<void> {
       `CREATE INDEX IF NOT EXISTS idx_leaderboard_rank ON leaderboard(score DESC, updated_at ASC)`,
     ],
     "write"
+  );
+
+  // Migrate pre-ownership tables in place
+  const runCols = await client.execute("PRAGMA table_info(runs)");
+  if (!runCols.rows.some((r) => String(r.name) === "owner_hash")) {
+    await client.execute("ALTER TABLE runs ADD COLUMN owner_hash TEXT");
+  }
+  const lbCols = await client.execute("PRAGMA table_info(leaderboard)");
+  const lbColNames = new Set(lbCols.rows.map((r) => String(r.name)));
+  if (!lbColNames.has("public_tag")) {
+    await client.execute("ALTER TABLE leaderboard ADD COLUMN public_tag TEXT");
+  }
+  if (!lbColNames.has("owner_hash")) {
+    await client.execute("ALTER TABLE leaderboard ADD COLUMN owner_hash TEXT");
+  }
+  await client.execute(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_leaderboard_owner ON leaderboard(owner_hash)"
   );
 }
 
