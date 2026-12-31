@@ -318,7 +318,7 @@ async function bootstrap(): Promise<void> {
       const isMine =
         me !== null && entry.username === me.username && entry.publicTag === me.publicTag;
       const row = document.createElement("div");
-      row.className = entry.rank <= 5 ? "lb-row top5" : "lb-row";
+      row.className = entry.rank === 1 ? "lb-row top1" : "lb-row";
       if (isMine) row.classList.add("mine");
 
       const rankEl = document.createElement("span");

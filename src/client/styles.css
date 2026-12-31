@@ -486,7 +486,7 @@ body {
   font-size: 9px;
 }
 
-.lb-row.top5 {
+.lb-row.top1 {
   border-color: var(--ember);
   background: linear-gradient(90deg, rgba(254, 104, 43, 0.22), var(--ink));
 }
@@ -495,7 +495,7 @@ body {
   color: var(--twilight);
 }
 
-.lb-row.top5 .lb-rank {
+.lb-row.top1 .lb-rank {
   color: var(--lamplight);
 }
 
@@ -694,7 +694,7 @@ body {
   color: var(--cream);
 }
 
-.lb-row.top5 .lb-score {
+.lb-row.top1 .lb-score {
   color: var(--lamplight);
 }
 
